@@ -1,0 +1,8 @@
+# torch: install the CUDA build separately (see README), not from PyPI's default wheel.
+torch
+transformers
+fastapi
+uvicorn
+httpx
+numpy
+matplotlib

@@ -1,0 +1,10 @@
+__pycache__/
+.venv/
+.env
+*.pt
+*.pth
+*.safetensors
+*.bin
+*.onnx
+models/
+hf_cache/

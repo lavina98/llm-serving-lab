@@ -17,6 +17,7 @@ It continues [ml-fundamentals](https://github.com/lavina98/ml-fundamentals), whi
 
 ```
 engine/      Week 1: my own serving engine (request anatomy, naive / static / continuous batching)
+loadgen/     load generator used by every benchmark (closed / open loop, TTFT / TPOT / ITL percentiles, goodput) + mock server
 ```
 
 ## Setup

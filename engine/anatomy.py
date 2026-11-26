@@ -12,7 +12,7 @@ The four latency metrics every serving benchmark reports (vLLM, TensorRT-LLM, Tr
   TPOT - time per output token: (E2E - TTFT) / (n - 1) = one request's average ITL.   "How fast does it stream?"
   E2E  - end-to-end latency: arrival -> last token = TTFT + TPOT x (n - 1)
 
-YOUR PART: generate_stream() and request_metrics() - marked TODO.
+YOUR PART: generate_stream() and request_metrics() (now in loadgen/metrics.py).
 generate_stream() becomes the core of the naive server on Day 3, so write it carefully.
 
 Run:  python anatomy.py      (~1 min; downloads GPT-2 the first time)
@@ -31,6 +31,8 @@ from transformers import GPT2LMHeadModel, GPT2TokenizerFast
 
 sys.stdout.reconfigure(encoding="utf-8")
 HERE = Path(__file__).parent
+sys.path.insert(0, str(HERE.parent / "loadgen"))
+from metrics import request_metrics  # noqa: E402
 RESULTS = HERE / "results"
 DEV, DTYPE = "cuda", torch.bfloat16      # serving runs in 16-bit (Month 1, Day 10)
 
@@ -82,35 +84,7 @@ def generate_stream(model, ids: torch.Tensor, max_new_tokens: int):
         yield int(nxt)
 
 
-def request_metrics(t_arrival: float, token_times: list[float]) -> dict:
-    """TODO: turn one request's timestamps into the latency metrics, all in MILLISECONDS.
-
-        t_arrival:   time.perf_counter() when the request arrived (seconds)
-        token_times: time.perf_counter() when each output token was ready, in order (seconds)
-        returns:     {"ttft_ms": float, "tpot_ms": float, "itl_ms": list[float], "e2e_ms": float, "n_tokens": int}
-
-      - ttft = first token time - arrival
-      - e2e  = last token time - arrival
-      - itl  = the gaps between consecutive token times: n tokens -> n - 1 gaps
-      - tpot = (e2e - ttft) / (n - 1). With only 1 token there are no gaps: use 0.0
-      seconds -> ms: x 1000
-
-      Example: arrival 0.0, tokens at 0.020, 0.025, 0.031 (seconds)
-               -> ttft 20, itl [5, 6], e2e 31, tpot (31 - 20) / 2 = 5.5, n_tokens 3
-    """
-
-    n = len(token_times)
-    ttft = (token_times[0] - t_arrival) * 1000                 # seconds -> ms
-    e2e = (token_times[-1] - t_arrival) * 1000
-    itl = [(token_times[i+1] - token_times[i]) * 1000 for i in range(0, n - 1)]
-    tpot = (e2e - ttft) / (n - 1) if n > 1 else 0.0            # 1 token -> no gaps
-    return {
-        "ttft_ms": ttft,
-        "tpot_ms": tpot,
-        "itl_ms": itl,
-        "e2e_ms": e2e,
-        "n_tokens": n,
-    }
+# request_metrics(): moved to loadgen/metrics.py on Day 2 (the load generator uses it too)
 
 
 # ---------------------------------------------------------------- helpers (boilerplate)

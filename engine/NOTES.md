@@ -7,7 +7,7 @@ The question this week answers: **when many users send requests at once, how sho
 | Day | Work | Status |
 |---|---|---|
 | 1 | Anatomy of one request: prefill vs decode, TTFT / TPOT / ITL / E2E (`anatomy.py`) | ✅ |
-| 2 | Load generator: async client, Poisson arrivals, concurrency sweep, p50/p95/p99, goodput (`../loadgen/`) | 🔄 |
+| 2 | Load generator: async client, Poisson arrivals, concurrency sweep, p50/p95/p99, goodput (`../loadgen/`) | ✅ |
 | 3 | Naive server: FastAPI + streaming, one request at a time | |
 | 4 | Static batching: batch window, padding waste, head-of-line blocking | |
 | 5–6 | Continuous batching: a scheduler that adds and removes sequences at every decode step | |
@@ -115,7 +115,7 @@ To check that the tool measures correctly, Day 2 runs it against `mock_server.py
   - `loadgen/metrics.py` → `summarize()`: many requests → percentiles, throughput, goodput (worked example in the docstring)
   - `loadgen/loadgen.py` → `poisson_gaps()`: random gaps between arrivals
 - [x] `cd loadgen` → `python day2.py` (~4 min; it starts and stops the mock server) → `day2.png`, `results/day2.json`
-- [ ] Answer the questions, write "What I learned": **revisit on Oct 22**. Re-derive Q2, Q3 and Q5 myself before reading the answers below
+- [x] Answer the questions, write "What I learned" (Q2 and Q5 answered by Claude; reviewed in a quiz on Nov 26, with gaps on Little's law, bursts and goodput)
 
 ### Predictions (before running)
 The mock serves one request at a time and each request takes ~326 ms.

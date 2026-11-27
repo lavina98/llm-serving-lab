@@ -8,7 +8,7 @@ The question this week answers: **when many users send requests at once, how sho
 |---|---|---|
 | 1 | Anatomy of one request: prefill vs decode, TTFT / TPOT / ITL / E2E (`anatomy.py`) | ✅ |
 | 2 | Load generator: async client, Poisson arrivals, concurrency sweep, p50/p95/p99, goodput (`../loadgen/`) | ✅ |
-| 3 | Naive server: FastAPI + streaming, one request at a time | |
+| 3 | Naive server: FastAPI + streaming, one request at a time (`naive_server.py`) | ✅ |
 | 4 | Static batching: batch window, padding waste, head-of-line blocking | |
 | 5–6 | Continuous batching: a scheduler that adds and removes sequences at every decode step | |
 | 7 | Benchmark naive vs static vs continuous, charts, quiz | |
@@ -193,3 +193,111 @@ Mock of Day 1's GPT-2 server: one request at a time, prefill 5 ms + 0.025 ms/tok
 - **Goodput, not throughput, is the real capacity.** Throughput kept rising to 2.68 req/s, but goodput peaked at ~2.05 at 82% load and then fell. Running a server near 100% utilization ruins the tail.
 - **Know the tool's own error.** The load generator adds ~4.5 ms to TTFT and nothing to TPOT: fine for loaded or large-model benchmarks, significant for tiny batch-1 TTFTs.
 - **Little's law (L = λW) is a sanity check** for any benchmark: in a closed loop L should ≈ C. The gap at high C is the end-of-run drain, a reminder to use enough requests per level.
+
+
+## Day 3: Naive server (`naive_server.py`)
+
+Day 1's `generate_stream()` behind a real HTTP API: FastAPI, streaming, **one request at a time**. It speaks the same API as vLLM and the Day 2 mock (`POST /v1/completions`, server-sent events), so the Day 2 load generator measures it unchanged. Now the numbers come from the real GPU instead of a mock.
+
+This is the **baseline** that static batching (Day 4), continuous batching (Days 5–6) and vLLM (Week 2) have to beat.
+
+### Two rules every Python LLM server must follow
+- **One request on the GPU at a time.** An `asyncio.Lock`: the first request runs and the rest wait in line (FIFO).
+- **Never block the event loop.** FastAPI handles every request on **one thread** (the asyncio event loop). While a GPU step runs on that thread, nothing else happens: no new requests accepted, no tokens sent, no `/health` answered. So each GPU step runs in a worker thread with `asyncio.to_thread`.
+
+### Tasks
+- [x] Read (~30 min):
+  - FastAPI, [Custom Response: StreamingResponse](https://fastapi.tiangolo.com/advanced/custom-response/#streamingresponse)
+  - Python docs, [asyncio: Running in threads](https://docs.python.org/3/library/asyncio-task.html#running-in-threads) (`asyncio.to_thread`)
+  - MDN, [Using server-sent events](https://developer.mozilla.org/en-US/docs/Web/API/Server-sent_events/Using_server-sent_events): the "Event stream format" section
+- [x] Write predictions (below) **before** running
+- [x] Fill in the TODO: `naive_server.py` → `stream_completion()` (an async generator; steps and a mini example in its docstring)
+- [x] Laptop **plugged in, Best performance mode**, other apps closed. On Day 1 a power-saving state doubled TPOT (5 → 11.5 ms), and this setup was tested in that slow state
+- [x] `cd engine` → `python day3.py` (~4 min; starts and stops the server) → `day3.png`, `results/day3.json`
+- [ ] Answer the questions, write "What I learned"
+
+### Predictions (before running)
+_Filled in by Claude from reasoning (Nov 27), not measured. My own first guesses: 1 "more", 2 "lower, because HTTP takes time", 4 "no, if one user at a time", 5 didn't know._
+Same workload as Day 2: 256-token prompt → 64 output tokens. SLO: TTFT ≤ 500 ms, TPOT ≤ 50 ms.
+1. 1 user over HTTP: TTFT p50 ≈ **15 ms** (Day 1 in-process 9.2 + load generator ~4.5 + server ~1–2: tokenize, copy to GPU) and TPOT p50 ≈ **5.2 ms** (Day 1: 5.03, plus a fraction of a ms per token for the thread hop, `decode()` and one SSE line)
+2. Capacity = 1000 / E2E ≈ **2.9 req/s**: E2E ≈ 15 + 63 × 5.2 ≈ 343 ms. **Slightly lower** than the mock's 3.06. HTTP's ~4.5 ms is paid once per request; only per-token costs are paid 63 times, and they are small
+3. Closed loop, 8 users: TTFT p50 ≈ **2,400 ms** (7 × 343 ms waiting for the others + 15 ms own TTFT; the mock: 2,311 ms)
+4. `nvidia-smi` GPU utilization with 16 users waiting ≈ **50%, well below 100%**, and **flat from 1 to 16 users**. A closed loop with 1 user already keeps the server busy nonstop, so more users add waiting, not GPU work. Below 100% because batch-1 decode is overhead-bound: the GPU sits idle between kernels while the CPU launches the next one
+5. With `next(gen)` called directly, `/health` would get **no answer until the streaming request finishes**: the GPU steps run on the event loop's only thread, and sending a token doesn't give the loop a free moment, so the whole server is frozen for the request
+
+### Predictions vs actual
+_Actual = my run (Nov 27), plugged in, Best performance. Comments by Claude._
+
+| # | Predicted | Actual | |
+|---|---|---|---|
+| 1a | 1 user TTFT p50 ≈ 15 ms | **11.8 ms** (Day 1 in-process: 9.2) | ✅ close, lower |
+| 1b | 1 user TPOT p50 ≈ 5.2 ms | **7.0 ms** (+2 ms/token, +39%) | ❌ |
+| 2 | capacity ≈ 2.9 req/s, slightly below the mock's 3.06 | **2.19 req/s** from part A (E2E 457 ms), but closed loop reached **2.83** at C=8 | ❌ from A, ✅ under load |
+| 3 | C=8 TTFT p50 ≈ 2,400 ms | **2,458 ms** (mock: 2,311) | ✅ |
+| 4 | GPU util ≈ 50%, flat from 1 to 16 users | **35–43%**, flat | ✅ |
+| 5 | with `next(gen)` directly, `/health` frozen for the whole request | not run by me; Claude's test of the blocking variant: frozen for the whole request. Fixed version: `/health` in **2 ms** mid-stream | ✅ (Claude's test) |
+
+1. **TTFT:** HTTP + server added only **+2.6 ms** over in-process, less than the ~4.5 ms the tool added on Day 2. So Day 2's 4.5 ms wasn't a fixed constant of the tool.
+2. **TPOT is where the server costs:** +2 ms on *every* token. Paid 63 times per request, that's ~125 ms per request, and why E2E is 457 ms instead of ~343. Per-token costs matter far more than per-request costs.
+3. **Surprise: TPOT went *down* with more users** (7.0 at C=1 → 5.3 at C=8) and came back at C=16 (8.0). Open question, see "Open issues" in Results.
+4. **Capacity from part A was too low.** Part A ran at TPOT 7.0, part B at 5.3–5.7. So part C's "load %" labels are overstated: 108% of 2.19 = 2.36 req/s ≈ 85% of the ~2.8 the server really managed. Part C never really went past capacity.
+
+### Questions
+1. The GPU runs one request at a time anyway, so why does the server need a lock? Without it, what happens to the TTFT and TPOT of two requests running at the same time? (Hint: two threads take turns on the GPU, token by token.) their caches and next token get polluted?
+   - *Fixed:* nothing gets polluted. Each request has its own generator with its own KV cache, so both answers stay correct. The real cost is **timing**. Without the lock, the two threads take turns on the GPU token by token. So each request gets a decode step only every other turn: **TPOT doubles** (~5.5 → ~11 ms) for both. B's TTFT gets better (it starts right away instead of waiting ~457 ms), but both finish late. Example, two 457 ms requests:
+     - with the lock (FIFO): A finishes at 457 ms and B at 914 ms, average **686 ms**
+     - without it (interleaved): both finish at ~914 ms, average **914 ms**
+
+     Same GPU work, same throughput, worse average. With 16 users interleaved, TPOT ≈ 16 × 5.5 ≈ 88 ms: **everyone** misses the 50 ms SLO, instead of only the people at the back of the queue. Also, 16 KV caches and activations sit in memory at once (an out-of-memory risk with bigger models), and the order is no longer FIFO but whatever the thread pool does. The lock turns "everyone a bit slow" into a fair queue.
+2. `nvidia-smi` showed 35–43% GPU utilization, yet throughput equals one user's speed. What does "GPU utilization" actually measure, and why is it a poor signal of whether an LLM server uses the GPU well? how much time the gpu was used.
+   - *Added:* precisely, the share of each sample period in which **at least one kernel** was running. It doesn't say how much of the GPU that kernel used. A batch-1 GPT-2 kernel keeps a small part of the 3050's SMs busy, and a single tiny kernel running nonstop would still read 100%. Here 38–43% means the GPU sat **idle ~60% of the time**, waiting for Python and the CPU to launch the next kernel (Day 1: overhead-bound). The number stayed flat from 1 to 16 users because the GPU work never changed: still one request at a time. Better signals are tokens/s per GPU and DCGM's profiling metrics (the ones you know from work): `DCGM_FI_PROF_SM_ACTIVE` / `SM_OCCUPANCY` (how much of the chip is used) and `DRAM_ACTIVE` (memory bandwidth, the real limit for decode). Week 2 puts these in Grafana.
+3. List every step one token goes through, from the GPU to the load generator. Which steps add to TTFT only, and which add to every token (TPOT)?only once -loading weights, prefilling, always=decoding, generating one token at a time
+   - *Fixed:* loading the weights happens once at **server startup**, not per request, so it's in neither. The path of one request:
+     - **Once per request (TTFT only):** client builds the JSON and sends `POST` → uvicorn parses HTTP → `req.json()` → tokenize the prompt → copy ids to the GPU → **wait for the lock** (the queue: 0 ms with 1 user, ~2.4 s with 8, *the* TTFT term under load) → prefill
+     - **Every token (TPOT):** decode step on the GPU → `int()` copies the id to the CPU and waits for the GPU → worker thread hands back to the event loop → `tok.decode` → `sse()` / `json.dumps` → StreamingResponse writes the chunk to the socket → loopback TCP → client reads and parses the SSE line, stamps the time → event loop sends the next `next(gen)` to a worker thread
+     - The first token pays both lists. Everything in the second list except the GPU step is the **+2 ms/token** the server added over Day 1 (5.0 → 7.0 ms).
+4. Where did the real server differ from the Day 2 mock, and why? Was the mock a good model of it?
+   - *Answer (Claude):* **Good model of the shape, wrong constants.**
+     - **Right:** flat throughput as users grow, TTFT growing ~linearly with C (C=8: 2,458 vs 2,311 ms), Little's law (7.14 vs 7.12), and goodput peaking then falling in the open loop. All queueing, which the mock modeled exactly.
+     - **Wrong:** the mock used Day 1's in-process TPOT, a constant 5.0 ms. The real server pays +0.3–3 ms/token for the per-token steps in Q3, and the extra **changes with load** (7.0 at C=1, 5.3 at C=8, 8.0 at C=16). So capacity is 2.2–2.8 req/s, not 3.06, and goodput is 20–35% lower.
+     - Lesson: use a mock to test the tool and the queueing logic, and measure the real thing for the numbers.
+5. TTFT grew with the number of users while TPOT stayed flat. Which of Days 4–6 attacks which problem?
+   - *Answer (Claude):* TTFT grew because of **waiting in line** (C=8: 2,458 ms ≈ 7 requests × ~350 ms ahead of you). TPOT stayed flat because each request runs alone once its turn comes. Both batching days attack the **queue**, by running several requests per GPU step. Batch-1 decode leaves the GPU idle most of the time (Q2), so 8 sequences per step cost little more than 1.
+     - **Day 4, static batching:** take up to B requests, run them together until **all** finish. Throughput rises a lot → the queue drains faster → TTFT falls. New costs: waiting for the batch window, padding, and **head-of-line blocking** (a request that arrives just after a batch starts waits for the whole batch to finish).
+     - **Days 5–6, continuous batching:** new requests join at the **next decode step**, and finished ones leave right away. That removes the batch-window wait and head-of-line blocking. TTFT ≈ queueing + prefill even under load, and TPOT stays close to flat (it rises a little as the batch grows).
+     - **Neither makes TPOT itself smaller.** That's per-token overhead (Q3) and kernel speed: CUDA graphs and vLLM (Week 2), quantization (Week 3).
+
+### Results
+Real GPT-2 (bf16) on the RTX 3050 behind `naive_server.py`, one request at a time; 256 → 64 tokens; SLO TTFT ≤ 500 ms, TPOT ≤ 50 ms. Plugged in, Best performance.
+
+![day3](day3.png)
+
+**Checks:** ✅ 16 tokens streamed, then `[DONE]` · ✅ `/health` answered in **2 ms** while a request streamed · ✅ a request sent mid-stream waited **2,545 ms** for its turn.
+
+**A. One user** (10 requests): TTFT **11.83** ms (Day 1 in-process 9.18) · TPOT **6.99** ms (Day 1: 5.03) · E2E **456.9** ms → capacity **2.19** req/s (mock: 3.06).
+
+**B. Closed loop** (32 requests per level; GPU memory ~1.9–2.1 GiB throughout)
+
+| users C | req/s | tok/s | TTFT p50 ms | TTFT p99 ms | TPOT p50 ms | E2E p50 ms | Little λ×W | SLO met | goodput | GPU util | mock TTFT p50 |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | 2.32 | 149 | 11 | 13 | 6.7 | 434 | 1.00 | 100% | 2.32 | 38% | 16 |
+| 2 | 2.60 | 166 | 379 | 475 | 5.7 | 720 | 1.97 | 100% | 2.60 | 42% | 341 |
+| 4 | 2.62 | 168 | 1,109 | 1,403 | 5.6 | 1,465 | 3.83 | 6% | 0.16 | 41% | 997 |
+| 8 | 2.83 | 181 | 2,458 | 2,583 | 5.3 | 2,796 | 7.14 | 6% | 0.18 | 43% | 2,311 |
+| 16 | 2.04 | 130 | 7,095 | 7,832 | 8.0 | 7,611 | 12.31 | 6% | 0.13 | 35% | 4,933 |
+
+**C. Open loop** (Poisson, 40 requests per rate; "load" is a fraction of part A's 2.19 req/s, which is too low: see prediction comment 4)
+
+| rate | load | req/s | TTFT p50 ms | TTFT p99 ms | TPOT p50 ms | ITL p99 ms | E2E p50 ms | SLO met | goodput | mock goodput |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 0.72 | 33% | 0.61 | 24 | 409 | 7.0 | 12.5 | 471 | 100% | 0.61 | 0.85 |
+| 1.42 | 65% | 1.20 | 27 | 1,154 | 6.2 | 12.3 | 433 | 90% | 1.08 | 1.69 |
+| 1.79 | 82% | 1.50 | 69 | 586 | 6.9 | 9.7 | 514 | 92% | **1.39** | 2.05 |
+| 2.01 | 92% | 1.69 | 242 | 998 | 6.7 | 9.5 | 680 | 68% | 1.14 | 1.93 |
+| 2.15 | 98% | 1.81 | 256 | 1,079 | 6.7 | 9.6 | 669 | 62% | 1.13 | 1.80 |
+| 2.36 | 108% | 1.98 | 289 | 1,051 | 6.5 | 10.0 | 700 | 65% | 1.29 | 1.48 |
+
+**Open issues (Claude):**
+- **TPOT 7.0 at C=1 vs 5.3 at C=8.** Same GPU work per token. A guess to test: each token makes two thread hand-offs (event loop → worker thread → event loop). When the machine is nearly idle, CPU cores sleep between tokens and wake slowly. With more clients, the CPU stays busier and awake. Batch-1 decode is CPU-bound (Day 1), so CPU wake-up and clock speed show up directly in TPOT.
+- **C=16 got worse:** TPOT 8.0, 2.04 req/s, TTFT 7.1 s vs 4.9 s for the mock. It ran ~2 min into a sustained run, so laptop thermal throttling is a candidate. Rerun C=16 alone to see if it repeats.
+- **Part C's capacity should come from part B's best closed-loop req/s (~2.8)**, not one user's E2E.

@@ -9,7 +9,7 @@ The question this week answers: **when many users send requests at once, how sho
 | 1 | Anatomy of one request: prefill vs decode, TTFT / TPOT / ITL / E2E (`anatomy.py`) | ✅ |
 | 2 | Load generator: async client, Poisson arrivals, concurrency sweep, p50/p95/p99, goodput (`../loadgen/`) | ✅ |
 | 3 | Naive server: FastAPI + streaming, one request at a time (`naive_server.py`) | ✅ |
-| 4 | Static batching: batch window, padding waste, head-of-line blocking | |
+| 4 | Static batching: batch window, padding waste, head-of-line blocking (`static_server.py`) | ✅ |
 | 5–6 | Continuous batching: a scheduler that adds and removes sequences at every decode step | |
 | 7 | Benchmark naive vs static vs continuous, charts, quiz | |
 
@@ -301,3 +301,173 @@ Real GPT-2 (bf16) on the RTX 3050 behind `naive_server.py`, one request at a tim
 - **TPOT 7.0 at C=1 vs 5.3 at C=8.** Same GPU work per token. A guess to test: each token makes two thread hand-offs (event loop → worker thread → event loop). When the machine is nearly idle, CPU cores sleep between tokens and wake slowly. With more clients, the CPU stays busier and awake. Batch-1 decode is CPU-bound (Day 1), so CPU wake-up and clock speed show up directly in TPOT.
 - **C=16 got worse:** TPOT 8.0, 2.04 req/s, TTFT 7.1 s vs 4.9 s for the mock. It ran ~2 min into a sustained run, so laptop thermal throttling is a candidate. Rerun C=16 alone to see if it repeats.
 - **Part C's capacity should come from part B's best closed-loop req/s (~2.8)**, not one user's E2E.
+
+
+## Day 4: Static batching (`static_server.py`)
+
+Day 3's lesson: with one request at a time, more users only make the line longer, and the GPU sits idle ~60% of the time (batch-1 decode is overhead-bound). Static batching runs **several requests through the GPU together**: one decode step produces one token for *every* request in the batch.
+
+```
+Day 3 (naive), 4 requests:  [A ......... 457 ms][B ......... 457 ms][C .........][D .........]   D's first token: ~1.4 s
+Day 4 (static), 4 requests: [A+B+C+D prefill together, then 63 steps together]                   everyone's first token: ~window + prefill
+```
+
+**"Static"** = the batch is fixed once it starts. Nobody joins mid-batch, and the batch runs until its **longest** request finishes.
+
+### How the server works
+- `completions()` puts each request in a queue and streams from that request's own output queue.
+- One background task, `batcher()`, loops: `collect_batch()` → run `generate_batch()` for `max(max_tokens)` steps → after each step, hand every request its token. Only this task touches the GPU, so no lock is needed: the queue *is* the line.
+- Knobs: `max_batch` (16) and the batch **window** (20 ms): how long to wait for more requests after the first one arrives.
+
+### Padding: making different-length prompts into one tensor
+A tensor is a rectangle, so shorter prompts are filled with padding, **on the left**, so every row's last real token is in the last column.
+
+```
+prompts [5, 6, 7] and [8, 9]:   ids  [[5, 6, 7],   mask [[1, 1, 1],   positions [[0, 1, 2],
+                                      [0, 8, 9]]         [0, 1, 1]]              [0, 0, 1]]
+```
+The mask tells attention to ignore the padding. The positions number each row's *real* tokens from 0, so a prompt gets the same answer in a batch as alone.
+
+### The three costs of static batching (what parts D and E measure)
+- **Padding:** the GPU computes the pad tokens too. Prompts of 32 and 512 tokens in one batch → the short one is 94% padding.
+- **Wasted slots:** a 16-token request in a batch with a 256-token one is done after 16 steps, but its slot keeps computing for 240 more.
+- **Head-of-line blocking:** a request that arrives just after a batch starts waits for the **whole batch** to finish, however short the request.
+
+### Tasks
+- [ ] Read (~30 min):
+  - Anyscale, [How continuous batching enables 23x throughput in LLM inference](https://www.anyscale.com/blog/continuous-batching-llm-inference): up to and including "Static batching" (the rest is Days 5–6)
+  - Hugging Face, [Generation with LLMs: common pitfalls](https://huggingface.co/docs/transformers/llm_tutorial#common-pitfalls): "Wrong padding side"
+- [x] Write predictions (below) **before** running
+- [x] Fill in the 2 TODOs in `static_server.py`:
+  - `generate_batch()`: Day 1's `generate_stream()` for B prompts at once, with padding, mask and positions (example in the docstring)
+  - `collect_batch()`: the batching policy: when a batch starts and how many requests it takes (4 examples in the docstring)
+- [x] Laptop **plugged in, Best performance mode**
+- [x] `cd engine` → `python day4.py` (~5 min). It checks both TODOs first (`generate_batch` must give exactly the same tokens as serving each prompt alone), then starts the server → `day4.png`, `results/day4.json`
+- [ ] Answer the questions, write "What I learned"
+
+### Predictions (before running)
+Setup facts. Day 3 naive server: TPOT 5.3–7.0 ms, capacity 2.2–2.8 req/s; with 16 users TTFT p50 7,095 ms and 130 tok/s. Day 4: max_batch 16, window 20 ms, same 256 → 64 workload. SLO: TTFT ≤ 500 ms, TPOT ≤ 50 ms.
+_Filled in by Claude from reasoning (Nov 28), not measured. My own first guesses: 1 decode 1×, prefill "max_len×"; 2 TTFT same as Day 3's 1 user, TPOT 6, tok/s much more; 3 worse, "all 16 users' tokens must be processed"; 4 "after the batch ended"; 5 80%, 16-token requests wait longest "because they get padded"; 6 worse, "the first requests wait 250 ms more"._
+
+1. **A.** Decode step with 16 sequences ≈ **1.1×** B=1 (overhead-bound: 16 rows cost the same kernel launches as 1). Prefill of 16 prompts ≈ **8×** one prompt (~100 ms vs ~12 ms). 4,096 tokens in one pass is finally real math, so prefill grows ~linearly (Day 1: ~0.025 ms per prompt token).
+2. **B, 16 users:** TTFT p50 ≈ **125 ms** (up to 20 ms window + ~100 ms prefill of 16 prompts + a few ms HTTP), TPOT p50 ≈ **7 ms** (one step ~5.5 ms + sending 16 tokens per step from one event loop), tokens/s ≈ **1,800**: 16 × 64 = 1,024 tokens per batch of ~125 + 63 × 7 ≈ 570 ms. That's 14× Day 3's 130.
+3. **B, 1 user:** **worse**, ≈ **31 ms** vs 11. Nobody else is coming, but `collect_batch()` waits the full 20 ms window for them anyway. Batching costs latency when there's nothing to batch.
+4. **C, 2 req/s:** TTFT p50 ≈ **200 ms**, p99 ≈ **500 ms**, about the same as the naive server at this load. A batch of 1–2 requests runs ~450 ms and the server is busy most of the time. A request arriving mid-batch waits on average for **half the remaining batch**, ~225 ms, and nobody can join a running batch.
+5. **D:** ≈ **44%** of decode slots are useful. In a batch of ~12 random requests, at least one 256 is almost certain (chance of none = (2/3)¹² ≈ 1%), so the batch runs **256 steps**. The average request wants (16 + 64 + 256) / 3 = 112 tokens → 112 / 256 ≈ 44%. **All three lengths wait about the same (~2 s TTFT)**: your wait depends on the batch that's *running* when you arrive (almost always 256 steps), not on your own length. The 16-token requests suffer most relative to their size: ~2 s of waiting for 16 tokens of work.
+6. **E:** **worse**, by about the window: 250 ms window → TTFT ≈ +200 ms. During a ~500 ms batch at 6 req/s, ~3 requests pile up in the queue, and `collect_batch()` takes them immediately. The window only adds the few that arrive *during* it (250 ms × 6/s ≈ 1.5 more), and **everyone** in the batch waits for it. When the server is busy, the queue makes the batches, not the window.
+
+### Predictions vs actual
+_Actual = my run (Nov 28). Comments by Claude. ⚠️ Parts A and B ran in the **slow power state** (in-process B=1 step 12.3 ms vs 5.0 on Day 1); from part C on the laptop was fast again (TPOT ~7 ms at batch ~1.4). Ratios inside A and B still hold, absolute ms don't. Part D "fixed" is the same workload as B's C=16, run fast._
+
+| # | Predicted (Claude) | Actual | |
+|---|---|---|---|
+| 1a | decode step at B=16 ≈ 1.1× B=1 | **1.09×** (and B=32: 0.99×) | ✅ |
+| 1b | prefill of 16 ≈ 8× one | **5.7×** (106 vs 18.5 ms) | ✅ roughly |
+| 2 | 16 users: TTFT 125 ms, TPOT 7 ms, 1,800 tok/s | slow B: **134 ms, 14.5 ms, 961 tok/s**. Fast (D fixed): **119 ms, 8.9 ms, 1,491 tok/s** | ✅ TTFT, ❌ TPOT/tok/s ~25% off |
+| 3 | 1 user: worse, ~31 ms | **worse, 50 ms** (naive 11) | ✅ direction (slow prefill) |
+| 4 | 2 req/s: TTFT p50 200, p99 500 | p50 **193**, p99 **866** | ✅ p50, ❌ p99 |
+| 5a | ~44% of slots useful | **54%** | ✅ method right |
+| 5b | all lengths wait about the same (~2 s) | 16: **2,634** · 64: **2,174** · 256: **2,621** ms | ✅ |
+| 6 | longer window = worse by ~the window | W=0 **239** → W=250 **417** ms; batch only 2.9 → 4.3 | ✅ |
+
+1. **Batching is nearly free for decode.** A step costs the same for 1 or 32 sequences (12.3 vs 12.1 ms), so tokens/s goes 82 → **2,636 (32×)**. Prefill is different: 16 × 256 = 4,096 tokens is real math, so it grows ~linearly (18 → 106 → 212 ms for 1 → 16 → 32).
+2. **16 users: TTFT 7,095 → 119–134 ms (~55×), tok/s 130 → 961–1,491 (7–11×).** Same GPU, same model, only the scheduling changed.
+3. **TPOT got worse with batching** (8.9 ms at B=16 fast vs ~5.5–7 alone): the step is a bit slower, and the event loop sends 16 SSE lines per step. Still far below the 50 ms SLO.
+4. **p99 at 2 req/s was 866, not 500:** an unlucky request arrives right *after* a batch starts and waits for the whole of it (~750 ms), not half.
+5. **54% instead of 44%:** this sample happened to have 44 of 96 requests at 256 tokens (avg 137 tokens, not 112): 137 / 256 = 54%. All 7 mixed batches ran the full 256 steps. **Prompt padding was also 54%**.
+6. **Surprise, C=8 was worse than C=4 and C=16** (TTFT 472 ms, batch 4.6, same 5.3 req/s as C=4). The 8 users split into **two groups of ~4 that take turns**: group 2 arrives while group 1's batch runs, waits, then runs its own batch while group 1 waits. Once split, static batching never merges them, because nobody can join a running batch. C=16 got lucky: all 16 arrived within the first 20 ms window.
+
+### Questions
+1. Why does one decode step cost about the same for 1 and 16 sequences, while prefill gets ~linearly slower with more prompts? At what point would decode stop being "free"?
+because decode genreates only 1 token. prefill is complete prompt with varying length
+   - *Added:* right core. A decode step processes **1 token per sequence**, so 16 sequences = 16 tokens: almost no math. The step's time is **fixed costs paid once per step, whatever B is**: ~150 kernel launches from Python, and reading all 124M weights (~250 MB in bf16) from GPU memory. One read of the weights serves every row of the batch. Prefill is B × T tokens (16 × 256 = 4,096): now the math is the cost, so it grows ~linearly (18 → 106 → 212 ms).
+     - **When decode stops being free:** when the per-row work outgrows the fixed costs. The per-row work is mostly reading each sequence's **KV cache**. GPT-2 stores ~36 KB per token, so 32 sequences × ~320 tokens ≈ 370 MB, already more than the weights. My test: B=64 took 18.8 ms vs 12 at B=32. For bigger models and longer contexts the limit is KV cache **memory**, which is exactly what vLLM's PagedAttention manages (Week 2).
+2. With 16 users, static batching cut TTFT by a lot. But at low open-loop load its TTFT was worse than the naive server's. Explain it with a timeline of two requests arriving 100 ms apart.
+because in closed loop 1 request is processed at a time. open loop is basically n no of requests can come but only 1 will be processed at a time and the others will have to wait
+   - *Fixed:* that describes the **naive** server (Day 3), not static batching. Static batching *can* run many at once, but **only if they start together**. Timeline (TPOT ~7 ms, so one 64-token batch ≈ 460 ms):
+     ```
+     Static:  0 ms    A arrives -> window 20 ms -> batch [A] starts 20, A's first token ~32 ms
+              100 ms  B arrives. A's batch is running and B can't join it
+              480 ms  A's batch ends -> B taken + 20 ms window -> batch [B] starts 500 -> B's first token ~510 ms
+                      B's TTFT ≈ 410 ms
+     Naive:   A's first token 11 ms. B waits for A (ends ~457) -> B's first token ~470 -> TTFT ≈ 370 ms
+     ```
+     At low load requests rarely arrive together, so batches are size 1 (part C at 2 req/s: mean batch **1.4**) and static batching gives **no gain**. It only adds the window: 50 vs 11 ms at 1 user. And B still waits for A's *whole* batch, exactly like the naive server. Measured at 2 req/s: static 193 ms p50, naive ~70–240 ms around that rate. So "worse" is only clear at 1 user. At low load the honest answer is "no better, because nobody can join a running batch".
+3. Part D: why do the 16-token requests wait about as long as the 256-token ones? What fraction of the GPU's work was wasted, and on what?
+because they are in same batch and add padding. requets is over only when complete batch is over. gpu work is wasted on the padded data 
+   - *Fixed:* half right. "Waits until the batch is over" ✅, but it's the batch that's **already running when you arrive**, not your own. And padding isn't why anyone waits. **TTFT = time before your batch starts.** All 7 mixed batches ran the full 256 steps (each had at least one 256-token request), so every new arrival waited for a 256-step batch to finish, whatever its own length. A 16-token request: E2E 2,817 ms, of which **2,634 (94%) was waiting** for ~200 ms of its own work.
+     - **Wasted GPU work, two kinds:** **46% of decode slots** (24,576 slot-steps run, 13,152 useful) went to sequences that had **already finished** but stay in the batch until the longest is done. And **54% of prompt positions** in prefill were padding (32-token prompts padded to 512).
+4. What does the batch window trade? Why did a longer window barely change the batch size in part E? (Hint: when the server is busy, where do the requests in the next batch come from?)
+requests in next batch come from next request 
+   - *Fixed:* it trades **latency for batch size**: everyone in the batch waits up to the window, hoping more requests arrive to share the steps. But when the server is busy, the next batch comes from the **queue that built up while the previous batch ran**. ~490 ms per batch × 6 req/s ≈ 3 requests waiting → mean batch **2.9 at W=0**, with no window at all. The window only adds what arrives *during* it: 6 req/s × 0.25 s = 1.5 more → **4.3 at W=250** (2.9 + 1.5 ≈ 4.4, matches). +1.5 requests per batch for +180 ms TTFT for everyone = a bad trade. A window only helps at **low** load, when the queue is empty and batches would be size 1. Even then it costs latency, and at low load there's spare capacity, so throughput doesn't matter.
+5. What would a scheduler have to do differently to fix questions 2 and 3? (That's Days 5–6.)
+do dynamic batching and batch prompts of similar lengths together
+   - *Fixed:* careful with the name: "dynamic batching" (Triton's term, Week 3) means collecting requests within a window, which is basically what we built today. What fixes Q2 and Q3 is scheduling at **every decode step** ("iteration-level", i.e. **continuous batching**):
+     - after each step, **remove** finished sequences right away → no wasted slots (Q3)
+     - **add** waiting requests at the next step (prefill them and join the running batch) → B waits ~one step, not a whole batch (Q2), and the split groups at C=8 merge again
+     - **Grouping by length** helps only with prompt padding. You can't group by *output* length, because you don't know it in advance (real requests stop at end-of-text, `max_tokens` is only a cap). Continuous batching doesn't need to know it.
+
+### Results
+GPT-2 bf16 on the RTX 3050, `static_server.py` (max_batch 16, window 20 ms); 256 → 64 tokens unless noted; SLO TTFT ≤ 500 ms, TPOT ≤ 50 ms. ⚠️ A and B in the slow power state, C–E fast.
+
+![day4](day4.png)
+
+**Checks:** ✅ prompts of 20, 100 and 256 tokens in one batch = the same 24 tokens as alone (fp32) · ✅ `collect_batch()` passes all 4 timed examples.
+
+**A. In-process** (B copies of a 256-token prompt)
+
+| B | prefill ms | decode step ms | step vs B=1 | tokens/s | GPU mem MiB |
+|---|---|---|---|---|---|
+| 1 | 18.5 | 12.25 | 1.00× | 82 | 287 |
+| 2 | 19.9 | 12.39 | 1.01× | 161 | 320 |
+| 4 | 31.8 | 12.46 | 1.02× | 321 | 390 |
+| 8 | 72.1 | 12.45 | 1.02× | 643 | 524 |
+| 16 | 106.3 | 13.34 | 1.09× | 1,199 | 796 |
+| 32 | 211.6 | 12.14 | 0.99× | 2,636 | 1,340 |
+
+**B. Closed loop** (n = max(32, 4C) requests per level)
+
+| users C | req/s | tok/s | TTFT p50 | TTFT p99 | TPOT p50 | E2E p50 | SLO met | goodput | mean batch | GPU util | naive TTFT p50 | naive tok/s |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1 | 1.19 | 76 | 50 | 71 | 12.5 | 836 | 100% | 1.19 | 1.0 | 33% | 11 | 149 |
+| 2 | 2.70 | 173 | 56 | 69 | 12.7 | 860 | 100% | 2.70 | 2.0 | 40% | 379 | 166 |
+| 4 | 5.28 | 338 | 54 | 66 | 12.6 | 843 | 100% | 5.28 | 4.0 | 34% | 1,109 | 168 |
+| 8 | 5.29 | 339 | 472 | 908 | 13.1 | 1,307 | 50% | 2.65 | 4.6 | 35% | 2,458 | 181 |
+| 16 | 15.02 | 961 | 134 | 179 | 14.5 | 1,045 | 100% | 15.02 | 16.0 | 44% | 7,095 | 130 |
+
+**C. Open loop** (Poisson, 80 requests per rate; naive capacity ~2.2–2.8 req/s)
+
+| rate | req/s | tok/s | TTFT p50 | TTFT p99 | TPOT p50 | E2E p50 | SLO met | goodput | mean batch | GPU busy |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 2 | 1.80 | 115 | 193 | 866 | 7.3 | 754 | 80% | 1.44 | 1.4 | 72% |
+| 4 | 3.58 | 229 | 244 | 550 | 7.7 | 707 | 90% | 3.22 | 1.9 | 89% |
+| 8 | 6.80 | 435 | 269 | 571 | 7.8 | 757 | 89% | 6.04 | 3.6 | 94% |
+| 16 | 12.41 | 794 | 343 | 603 | 7.6 | 826 | 82% | 10.24 | 6.7 | 94% |
+| 24 | 17.29 | 1,107 | 407 | 663 | 8.2 | 954 | 65% | **11.24** | 10.0 | 96% |
+| 32 | 18.30 | 1,172 | 585 | 1,073 | 9.0 | 1,147 | 35% | 6.41 | 11.4 | 97% |
+
+**D. Mixed sizes** (16 users, 96 requests; prompts {32, 256, 512} × outputs {16, 64, 256})
+
+| workload | req/s | tok/s | TTFT p50 | TTFT p99 | TPOT p50 | E2E p50 | SLO met | goodput | mean batch | slots used | prompt padding |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| fixed 256 → 64 | 23.30 | 1,491 | 119 | 126 | 8.9 | 680 | 100% | 23.30 | 16.0 | 100% | 0% |
+| mixed | 4.22 | 578 | 2,543 | 3,456 | 12.4 | 3,555 | 38% | 1.58 | 13.7 | 54% | 54% |
+
+| mixed: output tokens | requests | TTFT p50 ms | E2E p50 ms |
+|---|---|---|---|
+| 16 | 30 | 2,634 | 2,817 |
+| 64 | 22 | 2,174 | 2,938 |
+| 256 | 44 | 2,621 | 5,586 |
+
+**E. Batch window** (open loop 6 req/s, 60 requests)
+
+| window | TTFT p50 | TTFT p99 | TPOT p50 | SLO met | goodput | mean batch |
+|---|---|---|---|---|---|---|
+| 0 ms | 239 | 540 | 7.4 | 90% | 5.27 | 2.9 |
+| 25 ms | 261 | 554 | 7.2 | 83% | 4.82 | 2.9 |
+| 100 ms | 428 | 688 | 8.0 | 63% | 3.66 | 3.5 |
+| 250 ms | 417 | 813 | 7.1 | 63% | 3.70 | 4.3 |
+
+**Open issues (Claude):**
+- **Rerun A and B in the fast state** before Day 7: the comparison with Day 3 is unfair to static batching (Day 3 ran fast). D's "fixed" row is the fast C=16 number to use meanwhile.
+- **Why did the laptop switch from slow to fast mid-run?** Both Day 3 (TPOT 7.0 at C=1, 5.3 at C=8) and today point to the CPU's power state. Worth checking: Windows power mode, and running `nvidia-smi -q -d CLOCK` during a slow run.

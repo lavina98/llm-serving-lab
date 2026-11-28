@@ -57,6 +57,12 @@ class Workload:
     prompt_len: int = 256       # prompt tokens per request
     max_tokens: int = 64        # output tokens per request (ignore_eos: always exactly this many)
     model: str = "gpt2"         # vLLM checks this name; our own servers ignore it
+    prompt_len_mix: tuple = ()  # Day 4+: if set, each request picks its prompt length at random from these
+    max_tokens_mix: tuple = ()  # Day 4+: same for output length (seed with random.seed() for repeatable runs)
+
+    def sample(self) -> tuple[int, int]:
+        return (random.choice(self.prompt_len_mix) if self.prompt_len_mix else self.prompt_len,
+                random.choice(self.max_tokens_mix) if self.max_tokens_mix else self.max_tokens)
 
 
 def high_res_timer():
@@ -73,7 +79,8 @@ def make_prompt(n_tokens: int) -> str:
 
 async def send_request(client: httpx.AsyncClient, url: str, wl: Workload) -> dict:
     """Send one streaming request; record the time each token arrives. Never raises: errors become records."""
-    payload = {"model": wl.model, "prompt": make_prompt(wl.prompt_len), "max_tokens": wl.max_tokens,
+    prompt_len, max_tokens = wl.sample()
+    payload = {"model": wl.model, "prompt": make_prompt(prompt_len), "max_tokens": max_tokens,
                "stream": True, "temperature": 0, "ignore_eos": True}
     t_send = time.perf_counter()
     times = []

@@ -10,7 +10,7 @@ The question this week answers: **when many users send requests at once, how sho
 | 2 | Load generator: async client, Poisson arrivals, concurrency sweep, p50/p95/p99, goodput (`../loadgen/`) | ✅ |
 | 3 | Naive server: FastAPI + streaming, one request at a time (`naive_server.py`) | ✅ |
 | 4 | Static batching: batch window, padding waste, head-of-line blocking (`static_server.py`) | ✅ |
-| 5–6 | Continuous batching: a scheduler that adds and removes sequences at every decode step | |
+| 5–6 | Continuous batching: a scheduler that adds and removes sequences at every decode step (`continuous_server.py`) | 🔄 |
 | 7 | Benchmark naive vs static vs continuous, charts, quiz | |
 
 
@@ -471,3 +471,135 @@ GPT-2 bf16 on the RTX 3050, `static_server.py` (max_batch 16, window 20 ms); 256
 **Open issues (Claude):**
 - **Rerun A and B in the fast state** before Day 7: the comparison with Day 3 is unfair to static batching (Day 3 ran fast). D's "fixed" row is the fast C=16 number to use meanwhile.
 - **Why did the laptop switch from slow to fast mid-run?** Both Day 3 (TPOT 7.0 at C=1, 5.3 at C=8) and today point to the CPU's power state. Worth checking: Windows power mode, and running `nvidia-smi -q -d CLOCK` during a slow run.
+
+
+## Day 5: Continuous batching (`continuous_server.py`)
+
+Day 4's static batching had two problems: **nobody can join a running batch** (a request arriving 100 ms late waits for the whole batch; 8 users split into two groups taking turns), and **finished requests keep their slot** (46% of decode work wasted). Continuous batching decides the batch at **every decode step**:
+
+```
+step 1:  A B C D
+step 2:  A B C D E        <- E arrived: prefill it, then it decodes with everyone from the next step
+...
+step 9:  A C D E F        <- B finished and left at once; F took its slot
+```
+
+Also called **iteration-level scheduling** (the Orca paper, 2022). vLLM, TGI and TensorRT-LLM all work this way.
+
+### How the server works
+- `RunningBatch` (Claude's): the GPU state of every running request in one set of tensors: the KV cache of all rows, **left-padded** to a common length, plus mask, positions and each row's newest token.
+  - `admit(r)`: prefill r's prompt **alone**, pad its KV cache into the batch → r's first token
+  - `step()`: one decode step for everyone → one token per row
+  - `remove(rows)`: drop those rows, and trim padding no row needs anymore
+- `scheduler()` (**yours**): the loop that decides, every step, who joins and who leaves.
+- No batch window: the queue fills the batch.
+
+### Tasks
+- [x] Read (~30 min):
+  - Anyscale, [How continuous batching enables 23x throughput](https://www.anyscale.com/blog/continuous-batching-llm-inference): the rest of the article, from "Continuous batching" on
+  - Orca paper, [Yu et al., OSDI 2022](https://www.usenix.org/conference/osdi22/presentation/yu): abstract + Figure 1 / section 3.1 (iteration-level scheduling) only
+- [x] Write predictions (below) **before** running
+- [x] Fill in the TODO: `continuous_server.py` → `scheduler()` (4 steps and a mini timeline in its docstring)
+- [x] Laptop plugged in (part A "fixed" still ran slow, see Predictions vs actual)
+- [x] `cd engine` → `python day5.py` (~2 min). 5 in-process checks first (answers, join, leave, max_batch, idle), then the server vs Day 4 → `day5.png`, `results/day5.json`
+- [x] Answer the questions (Q2 and Q5 answered by Claude). "What I learned" still to write, plus Days 3 and 4
+
+### Predictions (before running)
+Setup facts. Day 4 static (fast power state): mixed sizes TTFT p50 **2,543 ms** (16-token requests 2,634), goodput 1.58 req/s, 38% met the SLO; fixed 256 → 64 with 16 users: 23.3 req/s, TPOT 8.9 ms, ITL p99 11 ms; 8 users: TTFT 472 ms, mean batch 4.6 (two groups). A decode step costs ~the same for 1–16 rows; a batch-1 prefill of a 256-token prompt takes ~12–18 ms. Continuous: max_batch 16, newcomers are prefilled **one at a time**, and nobody decodes during a prefill.
+1. **Mixed sizes:** TTFT p50 of the 16-token requests ≈ _2500__ ms. Goodput ≈ _5__ req/s, _70__% meet the SLO.
+2. **Fixed 256 → 64, 16 users:** continuous throughput is better / the same / worse than static, because _better. because the requests that get completed are removed and new ones come in. So the token usage is not wasted__.
+3. **8 users:** TTFT p50 ≈ _2500__ ms, mean batch ≈ _2500__.
+4. **ITL p99** (the worst gap between two tokens) is better / the same / worse than static's ~11–18 ms, because ___. (Hint: what are the running requests doing while a newcomer prefills?)worse. because of your hint. the running reuqets wait for the prefill fo new one to complete 
+
+### Predictions vs actual
+_Actual = my run (Nov 29). Comments by Claude. ⚠️ Part A "fixed" (TPOT 16.9) and part B C=16 (TPOT 10.1) are the same workload but ran at very different speeds, most likely a power-state change during the run. Treat A fixed as suspect; rerun in Day 6._
+
+| # | Predicted | Actual | |
+|---|---|---|---|
+| 1a | mixed: 16-token TTFT p50 ≈ 2,500 ms | **57 ms** (Day 4: 2,634) | ❌ that's the static number |
+| 1b | goodput ≈ 5 req/s | **6.19** (Day 4: 1.58) | ✅ |
+| 1c | 70% meet the SLO | **100%** (Day 4: 38%) | ❌ too low |
+| 2 | fixed 256 → 64: better, slots aren't wasted | **worse**: 12.95 vs 23.3 req/s in A (suspect); C=16 in B: 21.6 vs static's fast 23.3 | ❌ |
+| 3 | C=8: TTFT ≈ 2,500 ms, batch ≈ "2500" | **52 ms**, batch **8.0** (Day 4: 472 ms, 4.6) | ❌ |
+| 4 | ITL p99 worse, running requests wait for the newcomer's prefill | **worse**: 30–103 ms vs static's 11–16 | ✅ |
+
+1. **1 and 3 used the static mental model.** The whole point of continuous batching is that a newcomer joins at the **next step** (~10 ms), not after the running batch (~2.5 s). So TTFT ≈ queue wait (~0) + own prefill (~17 ms) + a few steps: **~50 ms for every length.** By-length TTFT is 52–57 ms for 16, 64 and 256: your length no longer decides your wait, and neither does anyone else's.
+2. **100% met the SLO**, because TTFT dropped 45× and TPOT (17 ms) is still far below 50 ms.
+3. **Fixed workload: there was no waste to remove.** All requests are 256 → 64, so in static batching everyone finishes on the same step and no slot sits idle. Continuous batching only wins when lengths differ. On uniform work it *pays*: every newcomer is a separate batch-1 prefill that stalls the whole batch, while static prefills 16 prompts in one pass (106 ms vs 16 × ~17 = ~270 ms).
+4. **8 users: no more two groups.** A user who arrives while others run just joins: mean batch 8.0, TTFT 472 → 52 ms, req/s 5.3 → 14.0 (2.6×).
+5. **ITL p99 ✅, right reason.** While a newcomer prefills, all running rows wait. If several newcomers arrive together (16 users finishing at once on the fixed workload), the gap is several prefills in a row: ITL p99 103 ms ≈ 6 prefills. That's Day 6's fix.
+
+### Questions
+1. Why does a newcomer now wait only about one step? What is its *worst-case* wait (hint: the batch is full)?
+because it will only do its prefill and one decode and join the batch.  yes exactly worse case is batch fiull it has to wait unitil it gets space
+
+*Fixed:* the scheduler checks the queue **between every decode step**, so a newcomer waits at most for the step that's running (~10 ms), plus its own prefill (~17 ms). It doesn't wait for a decode of its own: its first token comes from the prefill. That's why TTFT was ~50 ms for every length. *Added, worst case:* the batch is full, so it waits until **the running request with the fewest tokens left** finishes. If all 16 just started 256-token outputs, that's ~256 × 17 ms ≈ **4.4 s**. Then it also waits for any requests ahead of it in the queue.
+2. Why did continuous batching fix Day 4's 8-user split into two groups?
+unclear question
+
+*Answered by Claude:* on Day 4, 4 users' requests started a batch, and the other 4 arrived a moment later. They couldn't join a running batch, so they waited and then ran **their own** batch, and the first 4 then waited for that one. Two groups of ~4 took turns, each idle half the time (mean batch 4.6, TTFT 472 ms). Continuous batching lets a late request **join at the next step**, so the second group merges into the first and never splits again: mean batch **8.0**, TTFT **52 ms**, 2.6× the req/s.
+3. What happened to ITL p99, and why? Give two ways to make it smaller. (One of them is vLLM's **chunked prefill**, Week 2.)
+because when a slot gets empty, new request comes and its prefill is done and others wait for its prefill to get completed
+way to make better- dont wait for its prefill to complete and go ahed with decode of the batch. once its prefill completed, add it to the batch 
+
+*Added:* ✅ the cause is right. It got as bad as **103 ms** because on the fixed workload all 16 requests finish at the same step, so ~16 newcomers arrive together and get **16 prefills in a row** (16 × ~17 ms), with every running row frozen. Three fixes:
+- **Batch the admits** (Day 6): one prefill for all waiting newcomers (~100 ms once, instead of 16 × 17).
+- **Chunked prefill** (vLLM, Week 2): split a prompt into chunks of ~512 tokens, and run one chunk *in the same forward pass* as the decode step. Running rows lose a few ms per step instead of freezing for the whole prefill. Your idea, "keep decoding while the prefill happens", is the spirit of this. On one GPU the two can't really run in parallel, so you **interleave** them.
+- **Disaggregated prefill** (DistServe, Splitwise; vLLM supports it): prefill on *separate GPUs*, then ship the KV cache to the decode GPUs. That's your idea taken literally.
+4. On the fixed 256 → 64 workload, was continuous faster or slower than static? When is static batching good enough?
+will be faster. because TTFT less waits for only its prefill not prefill of all requets. and if request> batch, static wait for all to complete but dynamic will keep admitting as and when slot free
+static batcing good when total requetss = batch size
+
+*Fixed:* **slower** on the fixed workload (12.95 vs 23.3 req/s in A; the Day 6 three-way run measures it properly). Your reasons are true for the **mixed** workload, but on fixed 256 → 64 **all requests finish on the same step**, so static wastes nothing. Continuous only adds cost there: 16 one-at-a-time prefills (~270 ms with nothing decoding) instead of one batched prefill (~106 ms). *When static is good enough:* requests of **similar length that arrive together**, such as offline batch jobs, eval runs and embeddings. That's close to your "requests = batch size": the batch fills and empties together.
+5. `RunningBatch` left-pads every row's KV cache to the longest row. What memory does that waste, and what does vLLM do instead? (A preview of **PagedAttention**, Week 2.)
+not sure
+
+*Answered by Claude:* every row gets KV slots up to the **longest row's** length. A 32-token request next to an 800-token one holds ~770 empty slots in every layer. GPT-2 stores 12 layers × (K + V) × 768 × 2 bytes ≈ **36 KB per token**, so that's ~27 MB of zeros for one short row. On Llama-8B (~128 KB per token) it would be ~100 MB. Also, whenever a longer request joins, **every row is re-padded and copied**. **vLLM's PagedAttention** stores the KV cache in fixed **blocks of 16 tokens**, taken from a shared pool as a request grows, with a per-request *block table* (like OS virtual memory pages). There's no padding, no copying when rows join or leave, and < 1 block wasted per request. So more requests fit in GPU memory, which means bigger batches.
+
+### What I learned
+_(yours: 3–5 lines)_
+
+---
+
+## Day 6: Batched prefill + the full benchmark (`continuous_server.py`, `day6.py`)
+
+Day 5's continuous batching fixed the waiting, but newcomers were prefilled **one at a time** while every running row froze. 16 newcomers arriving together = 16 × ~17 ms ≈ 270 ms of no decoding (ITL p99 ~103 ms), which is why it **lost to static batching on the fixed workload**. Today: admit newcomers in **groups**, with one padded prefill per group, capped by a **prefill token budget**. Then benchmark all three servers in **one run**, so the power state is the same for all.
+
+```
+Day 5:  prefill A | prefill B | prefill C | prefill D | step | step ...     running rows frozen for 4 prefills
+Day 6:  prefill A B C D (one pass)        | step | step ...                 frozen once, for ~one longer pass
+```
+
+### How it works
+- `prefill_group(model, prompts)` (**yours**): the first half of Day 4's `generate_batch`: left-pad, mask, position_ids, one forward pass → (kv, mask, first tokens)
+- `RunningBatch.admit_many(reqs)` (Claude's): calls `prefill_group`, merges the group into the running batch (same left-padding as Day 5's `admit`)
+- `scheduler_batched(engine)` (**yours**): Day 5's loop plus a `waiting` deque: drain the queue → pick a group from the front (room left, ≤ `prefill_budget` prompt tokens, always at least one) → `admit_many` → evict, step, evict
+- `POST /config {"admit": "one"|"batched", "max_batch", "prefill_budget"}`: day6.py switches between Day 5 and Day 6 behaviour on the same server
+
+### Tasks
+- [ ] Read (~20 min): vLLM docs, [Optimization and tuning](https://docs.vllm.ai/en/latest/configuration/optimization.html): the **Chunked prefill** section and what `max_num_batched_tokens` / `max_num_seqs` do. These are today's `prefill_budget` and `max_batch`.
+- [ ] Predictions (below), **before** running
+- [ ] TODO 1: `prefill_group()` (~10 lines)
+- [ ] TODO 2: `scheduler_batched()` (~20 lines; copy your Day 5 scheduler and change ADMIT)
+- [ ] Plugged in, **Best performance**
+- [ ] `python day6.py` (~6–8 min): 6 in-process checks (prefill, merge, groups, idle, budget, join), then:
+  - A: static vs one-at-a-time vs batched, on fixed and mixed
+  - B: open-loop goodput vs arrival rate
+  - C: `max_batch` 4 → 64
+  - D: `prefill_budget` 256 → 4096
+  - → `day6.png`, `results/day6.json`
+- [ ] Questions, "What I learned"
+
+### Predictions (before running)
+Setup facts. Prefill of one 256-token prompt ≈ 17 ms, of 16 at once ≈ 106 ms. A decode step ≈ the same cost for 1–16 rows; Day 4 part A: B=32 also flat. Static mixed capacity ≈ 4 req/s; Day 5 continuous mixed at 16 users: 6.2 req/s.
+1. **A, fixed 256 → 64:** ITL p99 for batched ≈ ___ ms (one-at-a-time: ~100 ms). Batched throughput vs static: better / same / worse?
+2. **B, open loop mixed:** static's goodput stops growing at ≈ ___ req/s, batched's at ≈ ___ req/s.
+3. **C, max_batch 4 → 64 with 64 users:** tokens/s grows ___× from 4 to 64. TPOT at 64 is ___ ms (at 16: ~9 ms). Which max_batch gives the best goodput, and why?
+4. **D, prefill_budget 256 → 4096:** as the budget grows, TTFT p50 goes up / down, and ITL p99 goes up / down.
+
+### Questions
+1. Why does one prefill of 16 prompts cost ~100 ms when 16 separate ones cost ~270 ms? (Think Day 4 part A: what is overhead-bound and what is compute-bound?)
+2. In C, what happens to TPOT as max_batch grows past 16, and why does a decode step stop being "free"? What would you set max_batch to for the 50 ms TPOT SLO?
+3. In D, explain each end of the trade-off: what does a small budget cost, and what does a big one cost? Did anything in D surprise you?
+4. B: at what arrival rate does each server stop meeting the SLO? Why does static collapse so much earlier?
+5. You're now the on-call for this server. Users complain "the first word takes forever" (TTFT), and a different group says "it stutters mid-answer" (ITL). Which knob do you turn for each, and what does the other group lose?

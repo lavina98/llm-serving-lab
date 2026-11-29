@@ -225,8 +225,21 @@ def prefill_group(model, prompts: list[list[int]]):
       = 16 prefills x ~17 ms = ~270 ms with every running request frozen (ITL p99 ~103 ms). One pass for all
       16 is ~106 ms (Day 4 part A): prefill gets batched just like decode.
     """
-    raise NotImplementedError("prefill_group() in continuous_server.py is your Day 6 TODO")
+    
+    T = max(len(p) for p in prompts)                       # longest prompt (len(max(...)) = longest LIST by value)
+    ids, mask = [], []
+    for p in prompts:
+        n_pad = T - len(p)
+        ids.append([0] * n_pad + p)                        # pad on the LEFT; + builds a new list
+        mask.append([0] * n_pad + [1] * len(p))
+    ids = torch.tensor(ids, device=DEV)                    # the model takes tensors, not lists
+    mask = torch.tensor(mask, device=DEV)
+    pos = (mask.cumsum(-1) - 1).clamp(min=0)               # once, on the whole (n, T) mask tensor
 
+    out = model(ids, attention_mask=mask, position_ids=pos, use_cache=True)
+    nxt = out.logits[:, -1, :].argmax(dim=-1, keepdim=True)        # (n, 1)
+    kv = [(layer.keys, layer.values) for layer in out.past_key_values.layers]
+    return kv, mask, nxt
 
 # ---------------------------------------------------------------- DAY 5, YOUR PART: the scheduler
 
@@ -316,7 +329,40 @@ async def scheduler_batched(engine):
         small budget -> shorter freezes, but newcomers wait more passes for their turn (TTFT grows)
       vLLM's version is max_num_batched_tokens; with chunked prefill it even splits one long prompt across steps.
     """
-    raise NotImplementedError("scheduler_batched() in continuous_server.py is your Day 6 TODO")
+
+    batch, waiting = engine.batch, engine.waiting
+    while True:                                                  # a server never stops scheduling
+        # 1. IDLE: only when nothing is running AND nobody is waiting (a leftover from a full batch counts)
+        if len(batch) == 0 and not waiting:
+            waiting.append(await engine.queue.get())
+
+        # 2. DRAIN: everyone who arrived meanwhile joins the line, in arrival order
+        while not engine.queue.empty():
+            waiting.append(engine.queue.get_nowait())
+
+        # 3. PICK: from the front, while there's a free slot and the next prompt fits the budget
+        group, tokens = [], 0
+        while waiting and len(batch) + len(group) < engine.max_batch:
+            nxt_len = len(waiting[0].ids)                        # peek first: if it doesn't fit, it stays in line
+            if group and tokens + nxt_len > engine.prefill_budget:
+                break                                            # (an empty group always takes one)
+            r = waiting.popleft()
+            group.append(r)
+            tokens += nxt_len
+
+        # 4. ADMIT: ONE prefill for the whole group; each newcomer gets its first token
+        if group:
+            firsts = await asyncio.to_thread(batch.admit_many, group)
+            for r, t in zip(group, firsts):
+                deliver(engine, r, t)
+            batch.remove([i for i, r in enumerate(batch.reqs) if r.done])   # max_tokens=1 is done already
+
+        # 5. STEP + EVICT: exactly as Day 5
+        if len(batch):
+            toks = await asyncio.to_thread(batch.step)
+            for r, t in zip(batch.reqs, toks):
+                deliver(engine, r, t)
+            batch.remove([i for i, r in enumerate(batch.reqs) if r.done])
 
 
 class Engine:

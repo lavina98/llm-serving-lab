@@ -10,7 +10,7 @@ The question this week answers: **when many users send requests at once, how sho
 | 2 | Load generator: async client, Poisson arrivals, concurrency sweep, p50/p95/p99, goodput (`../loadgen/`) | ✅ |
 | 3 | Naive server: FastAPI + streaming, one request at a time (`naive_server.py`) | ✅ |
 | 4 | Static batching: batch window, padding waste, head-of-line blocking (`static_server.py`) | ✅ |
-| 5–6 | Continuous batching: a scheduler that adds and removes sequences at every decode step (`continuous_server.py`) | 🔄 |
+| 5–6 | Continuous batching: a scheduler that adds and removes sequences at every decode step (`continuous_server.py`) | ✅ |
 | 7 | Benchmark naive vs static vs continuous, charts, quiz | |
 
 
@@ -577,29 +577,77 @@ Day 6:  prefill A B C D (one pass)        | step | step ...                 froz
 - `POST /config {"admit": "one"|"batched", "max_batch", "prefill_budget"}`: day6.py switches between Day 5 and Day 6 behaviour on the same server
 
 ### Tasks
-- [ ] Read (~20 min): vLLM docs, [Optimization and tuning](https://docs.vllm.ai/en/latest/configuration/optimization.html): the **Chunked prefill** section and what `max_num_batched_tokens` / `max_num_seqs` do. These are today's `prefill_budget` and `max_batch`.
-- [ ] Predictions (below), **before** running
-- [ ] TODO 1: `prefill_group()` (~10 lines)
-- [ ] TODO 2: `scheduler_batched()` (~20 lines; copy your Day 5 scheduler and change ADMIT)
-- [ ] Plugged in, **Best performance**
-- [ ] `python day6.py` (~6–8 min): 6 in-process checks (prefill, merge, groups, idle, budget, join), then:
+- [x] Read (~20 min): vLLM docs, [Optimization and tuning](https://docs.vllm.ai/en/latest/configuration/optimization.html): the **Chunked prefill** section and what `max_num_batched_tokens` / `max_num_seqs` do. These are today's `prefill_budget` and `max_batch`.
+- [x] Predictions (below), **before** running
+- [x] TODO 1: `prefill_group()` (~10 lines; my draft had the Day 4 bugs again, fixed by Claude)
+- [x] TODO 2: `scheduler_batched()` (~20 lines; I started idle/room/admit, Claude completed it)
+- [x] Plugged in, **Best performance**
+- [x] `python day6.py` (~6–8 min): 6 in-process checks (prefill, merge, groups, idle, budget, join), then:
   - A: static vs one-at-a-time vs batched, on fixed and mixed
   - B: open-loop goodput vs arrival rate
   - C: `max_batch` 4 → 64
   - D: `prefill_budget` 256 → 4096
   - → `day6.png`, `results/day6.json`
-- [ ] Questions, "What I learned"
+- [x] Questions (all 5 answered by Claude, at my request). "What I learned" still to write
 
 ### Predictions (before running)
 Setup facts. Prefill of one 256-token prompt ≈ 17 ms, of 16 at once ≈ 106 ms. A decode step ≈ the same cost for 1–16 rows; Day 4 part A: B=32 also flat. Static mixed capacity ≈ 4 req/s; Day 5 continuous mixed at 16 users: 6.2 req/s.
-1. **A, fixed 256 → 64:** ITL p99 for batched ≈ ___ ms (one-at-a-time: ~100 ms). Batched throughput vs static: better / same / worse?
-2. **B, open loop mixed:** static's goodput stops growing at ≈ ___ req/s, batched's at ≈ ___ req/s.
-3. **C, max_batch 4 → 64 with 64 users:** tokens/s grows ___× from 4 to 64. TPOT at 64 is ___ ms (at 16: ~9 ms). Which max_batch gives the best goodput, and why?
-4. **D, prefill_budget 256 → 4096:** as the budget grows, TTFT p50 goes up / down, and ITL p99 goes up / down.
+1. **A, fixed 256 → 64:** ITL p99 for batched ≈ _60__ ms (one-at-a-time: ~100 ms). Batched throughput vs static: better / same / worse? batched better
+2. **B, open loop mixed:** static's goodput stops growing at ≈ _2__ req/s, batched's at ≈ __4_ req/s.
+3. **C, max_batch 4 → 64 with 64 users:** tokens/s grows _16__× from 4 to 64. TPOT at 64 is _9__ ms (at 16: ~9 ms). Which max_batch gives the best goodput, and why?
+4. **D, prefill_budget 256 → 4096:** as the budget grows, TTFT p50 goes up / down, and ITL p99 goes up / down. ttft up. itl down
+
+### Predictions vs actual
+_Actual = my run (Nov 29), fast power state for the whole run (static fixed 23.2 req/s = Day 4's fast number). Comments by Claude._
+
+| # | Predicted | Actual | |
+|---|---|---|---|
+| 1a | fixed: batched ITL p99 ≈ 60 ms | **14.2 ms** (one-at-a-time 72, static 14.0) | ❌ better than predicted |
+| 1b | batched throughput better than static | **worse, by 8%**: 21.4 vs 23.2 req/s | ❌ |
+| 2a | static goodput stops growing at ≈ 2 req/s | never above **0.71**; at R=2 already only 28% meet the SLO | ✅ roughly |
+| 2b | batched stops at ≈ 4 req/s | **100% SLO up to 8 req/s**, goodput peaks at **5.3** (R=8), capacity ~8.5 | ❌ too low |
+| 3a | tok/s grows 16× from max_batch 4 → 64 | **3.7×** (603 → 2,251) | ❌ |
+| 3b | TPOT at 64 ≈ 9 ms | **24.9 ms** (step 6.0 → 20.0 ms) | ❌ |
+| 3c | best goodput: (blank) | **max_batch 64**: 32 req/s, 92% SLO | — |
+| 4a | bigger budget: TTFT up | **up**: 41 → 114 ms | ✅ |
+| 4b | bigger budget: ITL down | 30 → 34 → 44 → 26 → **14** ms: up, then **down** | ✅ end to end, see 5 |
+
+1. **Batched admits fixed the stall:** on fixed, ITL p99 went 72 → **14 ms**, the same as static. 16 newcomers now cost one ~100 ms pass instead of 16 × 17 ms. And it arrives right when the old batch has just finished, so it freezes almost nobody.
+2. **Static still wins the uniform workload by 8%.** Its TPOT is 8.9 vs 9.9 ms: continuous pays every step for bookkeeping (mask concat, rebuilding the cache after every join/leave, the Python scheduler pass). With identical requests there's nothing for continuous to win back. On **mixed** it's 6.9 vs 4.0 req/s and 100% vs 33% SLO. **Use continuous unless your traffic is uniform.**
+3. **On mixed, batching admits barely helped** (6.98 vs 6.87 req/s, ITL p99 74 → 54). The average group was only **2.2**: users finish at different times, so newcomers arrive one by one, and there's little to batch. The remaining 54 ms comes from **512-token prompts**, ~40 ms each to prefill. Batching can't shorten one long prompt. **Chunked prefill can:** it splits the prompt across several steps.
+4. **Open loop:** static misses the SLO even at **2 req/s**: TTFT p50 895 ms, waiting for 256-token batches. Batched stays at 100% up to 8 req/s, then breaks at 12 (54%). That's when the batch is full (11.2 of 16), new arrivals **queue**, and TTFT p99 jumps to 2.6 s. Same lesson as Day 2: goodput peaks below capacity.
+5. **max_batch: the decode step stops being free past 16.** The step time goes 6.0 / 6.1 / 8.4 / 11.7 / **20.0 ms** for 4 / 8 / 16 / 32 / 64 rows. Up to ~16 the step is overhead-bound (Day 4). Past that, there's real work: 64 rows × 12 layers of attention over ~300 tokens, plus bigger matmuls. So tok/s grows only 3.7×, not 16×, and TPOT triples (8.7 → 24.9). **But goodput is best at 64**, because with 64 users, a small max_batch makes everyone **queue**: TTFT at mb=4 is 6.3 s. TPOT 25 ms is still under the 50 ms SLO. **The right max_batch is the largest one whose TPOT still meets the SLO** (and, on a real GPU, fits in KV memory).
+6. **ITL p99 jumps to 123–141 ms at max_batch 32–64:** budget 4096 = 16 prompts per pass ≈ 110 ms, and now **32–64 running rows** freeze for it. Bigger batch = more requests hurt by each prefill.
+7. **D surprise: the biggest budget had the *lowest* ITL p99** (14 ms at 4096, vs 44 at 1024). With 16 users on a uniform workload, everyone finishes on the same step and re-arrives together:
+   - **Budget 4096:** all ~16 are admitted in 1–2 passes while the batch is **empty**, so the big prefill freezes nobody.
+   - **Budget 1024:** they trickle in 4 at a time over 4 passes, and each pass freezes the ones already admitted. More freezes per request, so a worse p99.
+   - On **mixed or open-loop** traffic, arrivals aren't synchronized, and a big budget *does* hurt: max_batch 64 above, mixed max prefill 162 ms.
+   - **The benchmark's workload shape decided the answer.** Always test with traffic that looks like production.
+8. **Budget vs throughput:** 17.6 → 22.1 req/s as the budget grows. A small budget means more, smaller prefill calls (each with fixed overhead), and more decode steps that run before the batch is full again.
 
 ### Questions
 1. Why does one prefill of 16 prompts cost ~100 ms when 16 separate ones cost ~270 ms? (Think Day 4 part A: what is overhead-bound and what is compute-bound?)
+
+*Answered by Claude:* a 256-token prefill alone doesn't fill the GPU. A big part of its ~17 ms is **fixed cost**: ~200 kernel launches, Python, reading the weights. One pass for 16 prompts pays that fixed cost **once**, and only the real math grows. 4,096 tokens finally make the matmuls big enough to keep the GPU busy. 16 separate prefills pay the fixed cost 16 times. Same reason a decode step is flat from 1 to 16 rows: batching shares the overhead.
+
 2. In C, what happens to TPOT as max_batch grows past 16, and why does a decode step stop being "free"? What would you set max_batch to for the 50 ms TPOT SLO?
+
+*Answered by Claude:* TPOT goes 8.7 → 14.0 → **24.9 ms** at 16 / 32 / 64. Up to ~16 rows the step is overhead-bound: the GPU waits on launches, so extra rows ride along for free. Past that, there's real work: the matmuls get 64 rows tall, and attention reads every row's KV cache (64 × ~300 tokens × 12 layers), so the step time (6 → 20 ms) grows with the batch. For the **50 ms TPOT SLO**: the largest max_batch with TPOT p99 < 50 ms. Here TPOT ≈ 25 ms at 64, so likely ~96–128 (TPOT roughly doubles per doubling of the batch). Then check that TTFT and KV-cache memory still fit, and leave headroom for long prompts. On this workload, **64 had by far the best goodput** (32 req/s vs 2 at max_batch 16): a small batch makes 64 users queue for seconds.
+
 3. In D, explain each end of the trade-off: what does a small budget cost, and what does a big one cost? Did anything in D surprise you?
+
+*Answered by Claude:* **small budget**: short freezes for running rows, but newcomers are admitted a few per pass. The last ones wait more passes (TTFT p99), there are more prefill calls with fixed overhead each, and the batch runs below full for longer (17.6 vs 22.1 req/s). **Big budget**: newcomers all start at once (fewer passes, more throughput), but one big prefill (~100 ms for 16 × 256) **freezes every running row** (ITL spike). **Surprise:** on this test, the biggest budget had the *lowest* ITL p99 (14 ms). 16 users on a uniform workload finish together and come back together, so the big prefill runs while the batch is **empty** and freezes nobody. A small budget admitted them 4 at a time, freezing the earlier ones 3 more times. With real, unsynchronized traffic a big budget hurts (part C: 141 ms at max_batch 64). Lesson: the benchmark's traffic shape can flip the answer.
+
 4. B: at what arrival rate does each server stop meeting the SLO? Why does static collapse so much earlier?
+
+*Answered by Claude:* **static** misses it from the lowest rate tested: 28% met at **2 req/s**, TTFT p50 895 ms. **Batched** holds 100% up to **8 req/s**, then drops to 54% at 12, when the batch is full (11 of 16) and new arrivals queue. Static collapses early because a newcomer can't join a running batch. With mixed sizes the running batch almost always contains a 256-token request (~3 s), so TTFT ≈ waiting for the rest of that batch, at **any** load. Continuous lets a newcomer in at the next step, so TTFT only grows once there's no free slot.
+
 5. You're now the on-call for this server. Users complain "the first word takes forever" (TTFT), and a different group says "it stutters mid-answer" (ITL). Which knob do you turn for each, and what does the other group lose?
+
+*Answered by Claude:*
+- **TTFT complaints** mean newcomers are waiting for a slot or for their turn to prefill. Raise **max_batch** (more slots, less queueing) and/or the **prefill budget** (admit more per pass). The cost goes to the **ITL group**: a bigger batch makes every step slower (TPOT 9 → 25 ms from 16 → 64), and bigger prefills freeze more running rows for longer (ITL p99 up to 141 ms).
+- **ITL complaints** mean running requests freeze during prefills. **Lower the prefill budget** (shorter freezes) or turn on **chunked prefill** (vLLM: prefill chunks share each step with decodes, so no freeze, just slightly slower steps). The cost goes to the **TTFT group**: newcomers are admitted more slowly.
+- If **both** are bad at once, no knob fixes it: the server is past capacity (part B at 12+ req/s). Add replicas, or a faster GPU or model, or move prefill to separate GPUs (disaggregated prefill).
+
+### What I learned
+_(yours: 3–5 lines)_

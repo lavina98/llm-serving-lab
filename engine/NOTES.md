@@ -11,7 +11,7 @@ The question this week answers: **when many users send requests at once, how sho
 | 3 | Naive server: FastAPI + streaming, one request at a time (`naive_server.py`) | ✅ |
 | 4 | Static batching: batch window, padding waste, head-of-line blocking (`static_server.py`) | ✅ |
 | 5–6 | Continuous batching: a scheduler that adds and removes sequences at every decode step (`continuous_server.py`) | ✅ |
-| 7 | Benchmark naive vs static vs continuous, charts, quiz | |
+| 7 | Benchmark naive vs static vs continuous, charts, quiz ([README](README.md)) | ✅ |
 
 
 ## Day 1: Anatomy of one request (`anatomy.py`)
@@ -651,3 +651,27 @@ _Actual = my run (Nov 29), fast power state for the whole run (static fixed 23.2
 
 ### What I learned
 _(yours: 3–5 lines)_
+
+---
+
+## Day 7: Write-up + Week 1 quiz
+
+- [x] [`README.md`](README.md): naive vs static vs continuous in one table, and what each step fixed and cost
+- [x] Week 1 quiz (Nov 29–30, answered by voice, no notes): **6.75 / 10**
+- [ ] "What I learned" for Days 3–6
+
+### Quiz
+| # | Topic | Score | What was missing |
+|---|---|---|---|
+| 1 | The 4 latency metrics, and which phase each reflects | ¾ | **E2E** forgotten. **TTFT = queue wait + prefill**: with 16 naive users, 7,095 ms of TTFT was almost all waiting |
+| 2 | Prefill is 0.2% of time → what to optimize | 1 | — (decode, by batching) |
+| 3 | Naive, 8 users: user 8's TTFT, throughput | 1 | ≈ 7 × 330 ms ≈ 2.3 s; ~3 req/s whatever the number of users. "One at a time", not "one per second" |
+| 4 | Open loop below capacity: why p99 ≫ p50 | 0 | **Bursts:** random arrivals clump. Most requests find the server idle (p50 ~20 ms); one arriving right behind another waits a whole service time (~330 ms) = the p99. Same miss as Day 2 |
+| 5 | Little's law, 20 req/s × 0.8 s | ¾ | L = 16 ✅. The implication: you need **≥ 16 slots (max_batch)** to sustain it, or requests queue and TTFT grows |
+| 6 | Why decode at B=16 ≈ B=1, and not at B=64 | ½ | Not "GPU parallelism" in general: a step at small B is **overhead-bound**. ~200 kernel launches and reading all weights once per step are paid **once for all rows**, and the extra rows' math is tiny. At 64 the math (64-row matmuls, attention over every row's KV cache) finally outweighs that overhead (step 6 → 20 ms). **Not memory**: 64 rows of GPT-2 KV ≈ 0.7 GB of 8 GB |
+| 7 | Two problems of static batching, with numbers | ¾ | Right ideas, no numbers: **wasted slots** (54% used on mixed) and **no joining** (head-of-line blocking: ~2.5 s TTFT for every length; 8 users split into 2 groups) |
+| 8 | Why continuous lost on fixed 256 → 64; when to pick static | ¾ | Batch was 16, not 56. Uniform requests finish together, so static wastes nothing, and continuous pays per-step bookkeeping + newcomer prefills (8% fewer req/s). Pick static for uniform, arriving-together work: offline batch jobs, evals, embeddings |
+| 9 | Why left padding | ½ | Every row's newest token must be at the **same right-edge column**: decode appends there, and logits are read from the last column. Right padding leaves gaps and reads padding logits |
+| 10 | On-call: "it stutters" (ITL) | ¾ | Cause ✅ (newcomers' prefills freeze decode), fixes ✅ (batched/budgeted prefill, chunked prefill). Missing: the knob (**lower the prefill budget / chunk size**) and its cost (**newcomers' TTFT goes up**) |
+
+**Pattern:** the queueing questions improved (Q3, Q5), but **bursts (Q4)** have now been missed twice. "Why is it slow" answers still drift to GPU capacity (Q6: "the GPU cannot hold it") when the answer is overhead vs real work. Review before Week 2: Day 2 notes 3–4, Day 4 note 1, Day 6 note 5.

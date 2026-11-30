@@ -8,7 +8,7 @@ It continues [ml-fundamentals](https://github.com/lavina98/ml-fundamentals), whi
 
 | Week | Focus | Status |
 |---|---|---|
-| 1 | [Build a tiny serving engine](engine/): load generator, naive server → static batching → continuous batching, on GPT-2 | 🔄 |
+| 1 | [Build a tiny serving engine](engine/): load generator, naive server → static batching → continuous batching, on GPT-2 ([results](engine/README.md)) | ✅ |
 | 2 | vLLM: PagedAttention, KV cache capacity, scheduler settings, chunked prefill, prefix caching, Prometheus + DCGM metrics | |
 | 3 | Quantization (AWQ/GPTQ int4) and NVIDIA Triton (dynamic batching, vLLM backend) | |
 | 4 | Production-style: gateway with admission control, Docker Compose stack, Helm chart, architecture diagram, final benchmarks | |

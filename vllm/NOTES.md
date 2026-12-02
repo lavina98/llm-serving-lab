@@ -1,0 +1,176 @@
+# Week 2: vLLM
+
+Week 1 built a serving engine from scratch: naive → static → continuous batching, with batched prefill and a prefill budget. Week 2 runs **vLLM**, the engine most companies actually deploy, and asks two questions:
+1. **What does vLLM do that our engine doesn't, and how much is each part worth?** PagedAttention, CUDA graphs, chunked prefill, prefix caching.
+2. **How do you size and tune it?** KV cache math, `max_num_seqs`, `gpu_memory_utilization`, `max_num_batched_tokens`, and the metrics to watch in production.
+
+Same load generator ([`../loadgen`](../loadgen/)), same SLO (TTFT ≤ 500 ms, TPOT ≤ 50 ms), same laptop: RTX 3050 8 GB. vLLM runs in **WSL2** (Linux only), in `~/vllm-env`; the benchmarks run from Windows and reach it on `localhost`.
+
+| Day | Topic | Status |
+|---|---|---|
+| 8–9 | vLLM up; GPT-2 on vLLM vs our own engine. Then PagedAttention + KV cache math on Qwen2.5-1.5B (one sitting) | 🔄 |
+| 10 | Knobs: `max_num_seqs`, `gpu_memory_utilization`, CUDA graphs on/off (`enforce_eager`) | |
+| 11 | Chunked prefill (`max_num_batched_tokens`, our Day 6 budget) + prefix caching | |
+| 12 | Observability: vLLM `/metrics`, Prometheus + Grafana, the 5 numbers to alert on | |
+| 13 | Write-up + Week 2 quiz | |
+
+---
+
+## Day 8: vLLM vs our own engine (`day8.py`)
+
+Same GPT-2, same GPU, same load generator and workloads as Day 6. The only change is the engine. Whatever vLLM wins by is the value of what it has and we don't:
+- **CUDA graphs:** a decode step replays ~200 kernel launches as one (our Day 6 step: 6 ms at batch 1–8, mostly launch overhead)
+- **PagedAttention:** the KV cache lives in fixed-size blocks (16 tokens in the paper, 64 in vLLM 0.34), with no left padding and no re-copying when requests join or leave
+- **Chunked prefill:** long prompts are split and mixed into decode steps, so no request freezes for a whole prefill (our ITL p99 54 ms on mixed)
+- **A scheduler in tight code**, with the CPU work (tokenizing, detokenizing, streaming) overlapped with the GPU, instead of our single Python loop
+- **max_num_seqs 256** (our max_batch 16–64)
+
+### Setup (done by Claude)
+- vLLM installed in WSL Ubuntu, in `~/vllm-env` (Python 3.12). WSL's own downloads from PyPI ran at ~80 KB/s (one slow CDN edge), so the packages were downloaded on Windows with `uv pip install --python-platform x86_64-manylinux_2_28 --target` and copied in
+- `day8.py` starts our server (Windows), runs everything, stops it, then starts `vllm serve gpt2` in WSL (`--gpu-memory-utilization 0.5 --max-model-len 1024`) and runs the same workloads. Windows reaches WSL on `localhost:8000`
+
+### Tasks
+- [ ] Read (~25 min): the vLLM blog post, [Easy, Fast, and Cheap LLM Serving with PagedAttention](https://blog.vllm.ai/2023/06/20/vllm.html) (all of it), and the [PagedAttention paper](https://arxiv.org/abs/2309.06180) (abstract + Figure 2)
+- [ ] Predictions (below), **before** running
+- [ ] TODO: `parse_metrics()` in `day8.py` (~10 lines): Prometheus text → {name: value}. The sampler uses it to read vLLM's batch size, queue and KV-cache use during each run
+- [ ] Plugged in, Best performance; `cd vllm` → `python day8.py` (~10 min)
+- [ ] Questions, "What I learned"
+
+### Predictions (before running)
+Setup facts. Ours (Day 6, max_batch 16): fixed 21.4 req/s, TPOT 9.9 ms, ITL p99 14 ms; mixed 6.9 req/s, ITL p99 54 ms. Our decode step: 6 ms at 1–8 rows, 8.4 at 16, 20 at 64. GPT-2's weights are ~250 MB; this GPU reads memory at ~190 GB/s, so just reading the weights takes ~1.3 ms per step.
+1. **A, fixed, 16 users:** vLLM ≈ _21.4__ req/s (_1__× ours), TPOT ≈ __9.9_ ms. Why?setup like us only
+2. **A, mixed:** vLLM ITL p99 ≈ _40__ ms (ours 54). Why? chunked prefill
+3. **C, 128 users, fixed:** vLLM ≈ __100_ tok/s, ours (max_batch 64) ≈50 ___ tok/s.
+4. **vLLM's startup log** reports its KV cache size in tokens. At `gpu_memory_utilization 0.5` (~4 GB) with GPT-2 at ~36 KB/token: ≈ _10k__ tokens, so ≈ _10__ requests of 1,024 tokens fit at once.
+
+### Predictions vs actual
+_Actual = run on Dec 1, plugged in. Ours first, then vLLM, same session. Comments by Claude._
+
+| # | Predicted | Actual | |
+|---|---|---|---|
+| 1 | fixed, 16 users: vLLM 21.4 req/s (1×), TPOT 9.9 ms | **56.2 req/s (2.7×)**, TPOT **3.6 ms** (ours 10.4) | ❌ |
+| 2 | mixed: ITL p99 40 ms, chunked prefill | **10.1 ms** (ours 55) | ½: right reason, 4× too pessimistic |
+| 3 | 128 users: vLLM 100 tok/s, ours 50 | **5,698 tok/s** vs ours **553** (10×) | ❌ off by ~50× (req/s, not tok/s?) |
+| 4 | KV cache ≈ 10k tokens, 10 requests of 1,024 | **95,552 tokens, 93×** | ❌ arithmetic: 3.5 GB ÷ 36 KB ≈ 100k, not 10k |
+
+**Results (vLLM / ours):** fixed **2.7×**, mixed **4.4×**, open loop at 32 req/s **11×** (100% vs 0% SLO), 64 users **17×**. Chart: `day8.png`.
+
+1. **The per-step cost is the headline:** vLLM's TPOT is **1.7 ms at 1 user** (ours 6.8) and **3.4–3.6 ms at 16** (ours 10.4). GPT-2's weights take ~1.3 ms to read, so vLLM runs close to the **memory floor**, while ours spends ~5 of its 6.8 ms on overhead: ~200 kernel launches from Python, HF's generic model code, our Python scheduler. That's **CUDA graphs + fused kernels (FlashAttention) + a scheduler that overlaps CPU work with the GPU**. Day 10 measures the CUDA-graph share with `enforce_eager`.
+2. **Mixed sizes: ITL p99 10 vs 55 ms.** vLLM's chunked prefill (on by default) mixes prompt chunks into decode steps, so a 512-token prompt never freezes the batch. Ours froze everyone for up to 207 ms per group prefill.
+3. **Our engine fell off a cliff from 12 req/s, and the cause is memory.** Our server's GPU memory went from **1.5 GB to 7.7 GB of 8 GB** during the 24 req/s run (Claude re-ran it to check), and the decode step from 8 ms to **70–137 ms**. Every row is padded to the longest one (up to 768 tokens × 30–60 rows), every join **copies the whole batch's KV cache** (old + new, briefly twice), and each prefill computes logits for **every** prompt position (n × T × 50,257 vocab). Near the 8 GB limit, Windows starts spilling GPU memory into system RAM, and everything slows down, including the later 16-user run (step 36 ms, vs 10 ms fresh). **vLLM reserves a fixed KV pool at startup (95,552 tokens), stores it in blocks with no padding or copying, and only admits what fits.** Its memory never grows during a run. That is PagedAttention's real job: not just less waste, but **predictable memory**.
+4. **vLLM never hit its limit in B:** 100% SLO at 32 req/s with a mean batch of only 8.8 and TPOT 2.9 ms. Our test simply didn't go high enough. Its tok/s kept growing to 128 users (5,698), with TPOT 3.4 → 10 → 19 ms at 16 / 64 / 128. Decode does get more expensive with batch size, just from a 3× lower starting point.
+5. **Even at 1 user, vLLM is 3.9× faster** (8.7 vs 2.2 req/s). No batching involved: pure per-step efficiency.
+
+### Questions
+1. Which of vLLM's features explains most of the gap in A fixed? How would you prove it? (Day 10 does: `enforce_eager`.)paged attention
+
+*Fixed:* not PagedAttention: on the fixed workload every request has the same length and they join together, so there's little padding to save. The gap is **per-step speed**: TPOT 3.6 vs 10.4 ms at 16 users, and 1.7 vs 6.8 ms at **1 user**, where paging and batching can't matter at all. That's CUDA graphs (one launch instead of ~200), fused kernels, and a scheduler that overlaps CPU work with the GPU. **Proof:** rerun vLLM with `--enforce-eager` (no CUDA graphs) and see how much of the 1.7 ms comes back (Day 10).
+2. Our server's TPOT rose from 6 → 20 ms as the batch grew 8 → 64. What did vLLM's do at 64–128 users, and why?it did attention paging so more users could come and also prefill chuncking so itl did not increase significantly
+
+*Fixed:* vLLM's TPOT rose too, 3.4 → 10.0 → 19.4 ms at 16 / 64 / 128 users: decode does real work past ~16 rows on any engine (Day 6). But from a 3× lower base, and **smoothly**. Ours went 10 → 175 ms at 64 users, because our memory blew up (note 3 above). Paging is the right idea for the *users-fit* part ✅ (vLLM ran 108 at once), but TPOT itself comes from per-step efficiency. Chunked prefill keeps **ITL** low (41.6 vs 699 ms at 128 users), not TPOT.
+3. In B, where does vLLM's goodput stop following the arrival rate? What's the limit there: the GPU, the KV cache, or the CPU?gpu 
+
+*Fixed:* trick question: **it never stopped.** 100% SLO and goodput = arrival rate all the way to 32 req/s, with a mean batch of only 8.8 and KV use far below its 95k tokens. We didn't push hard enough. The closed loop shows where it heads: at 128 users TPOT reached 19 ms and TTFT p99 658 ms (91% SLO). So the limit would be **GPU compute** (decode steps get slower with batch size), long before the KV cache (95,552 tokens ÷ 320 per request ≈ 300 requests) or the CPU. You named the right limit, but read the table first: the answer was "not reached".
+4. The startup log's "maximum concurrency" figure: how is it computed, and why is it a *worst case*? many instances started together
+
+*Fixed:* it's **KV cache tokens ÷ max_model_len**: 95,552 ÷ 1,024 = **93.3×**. It's a worst case because it assumes every request uses the **full** context. Ours use 256 + 64 = 320 tokens (fixed) or up to 768 (mixed), so ~300 fixed-size requests would fit at once. Real capacity depends on your traffic's real lengths: always compute it from your own token distribution, not the log line.
+5. Name one thing our engine does that vLLM does too, and one measurable thing vLLM does that ours doesn't, with the number from today's run. we also do contigous batching so does vllm. vllm does paged ttanetion and prefillchunk which we dont
+
+*Added:* ✅ both right. The question asked for numbers: **ITL p99 on mixed: 10 ms (vLLM) vs 55 ms (ours)**, from chunked prefill; **GPU memory: fixed 95,552-token KV pool vs ours growing to 7.7 of 8 GB**, from PagedAttention; and **TPOT 3.6 vs 10.4 ms** from CUDA graphs and fused kernels, which you didn't list.
+
+## Day 9: PagedAttention + KV cache math (`day9.py`), same sitting as Day 8
+
+Now a real chat model: **Qwen2.5-1.5B-Instruct** in bf16, 12× GPT-2's parameters. The question: **how many requests fit on an 8 GB GPU, and what happens when they don't?**
+
+vLLM's memory plan at startup:
+```
+8 GB x gpu_memory_utilization (0.85) = 6.8 GB budget
+  - weights         1.54 B params x 2 bytes ≈ 3.1 GB
+  - overhead        activations for the largest batch + CUDA graphs ≈ 0.5 GB
+  = KV cache        everything left, cut into 64-token BLOCKS (PagedAttention; the paper used 16)
+```
+A request takes blocks as it grows: a 512-token prompt needs 8 blocks, and one more every 64 generated tokens. When there are no free blocks, the scheduler **stops admitting** newcomers (they queue). If running requests still need to grow, it **preempts** one: frees its blocks, puts it back in the queue, and recomputes it later.
+
+### Tasks
+- [ ] Reading: same as Day 8 (the PagedAttention blog post covers blocks, the block table and sharing)
+- [ ] Predictions (below)
+- [ ] TODO: `kv_bytes_per_token(cfg)` and `predict_kv_tokens(cfg, gpu_gb, gpu_util, overhead_gb)` in `day9.py` (~6 lines total; the formulas are in the docstrings)
+- [ ] `python day9.py` (~12 min):
+  - A: your KV prediction vs vLLM's startup log
+  - C: 4 → 64 users with the full KV cache
+  - B: the same load with the KV cache capped at 128 blocks × 64 = 8,192 tokens
+- [ ] Questions, "What I learned"
+
+### Predictions (before running)
+Setup facts. GPT-2: 12 layers, 12 heads, hidden 768 → 36 KB/token. Qwen2.5-1.5B: 28 layers, 12 query heads but only **2 K/V heads** (grouped-query attention), hidden 1,536, 1.54 B params.
+head dim = 1536/12= 128
+token = 2* 1536 * 2* 128 *2 /1024 = 1536 KB
+
+ Workload: 512-token prompt → 256 output tokens, so up to 768 tokens of KV per request.
+1. Qwen's KV per token is bigger / smaller than GPT-2's 36 KB: ≈ 1536___ KB. Why, with 12× the parameters? bigger. because more params and more hidden layers
+2. vLLM's KV cache at 0.85 of 8 GB ≈ _2539__ tokens ≈ __3_ requests of 768 tokens at once.
+0.85*8- 1.54*2 (0 overhead) = 
+3. **B, capped at 8,192 tokens, 64 users:** running at once ≈ ___; TTFT p50 ≈ better / worse than with the full cache, by about ___×; preemptions: yes / no?
+
+*Fixed (Claude):*
+- **1.** The formula has the **layers** in it, not the hidden size: 2 (K,V) × **28 layers** × **2 KV heads** × 128 head_dim × 2 bytes = **28,672 B ≈ 28 KB**. That is **smaller** than GPT-2's 36 KB, not bigger. Your head_dim (128) was right; the slip was putting 1,536 where 28 goes. The "why" is the real lesson: **KV size doesn't follow parameter count.** It follows layers × KV heads × head_dim. Most of Qwen's parameters are in the MLPs and the embedding, and those store nothing per token. Grouped-query attention cuts KV heads from 12 to 2. With full multi-head attention, Qwen would need 2 × 28 × 12 × 128 × 2 = 172 KB/token, 6× more.
+- **2.** Your method was right: budget − weights, then divide by bytes/token. It inherited the 1,536 KB error, though. With 28 KB/token it gives (6.8 − 3.08) GB / 28,672 ≈ 130K tokens with zero overhead, or 112K with 0.5 GB of overhead. vLLM actually gave **71,680 tokens ≈ 93 requests** of 768 tokens. The gap from 112K comes from overhead (see Q1).
+- **3.** Skipped. Actual: **10.9 running** (8,192 / 768 = 10.7), TTFT p50 **18× worse** (26.0 s vs 1.4 s), and **yes, 68 preemptions**.
+
+### Predictions vs actual
+| | Predicted | Actual | Score |
+|---|---|---|---|
+| 1. KV per token | 1,536 KB, bigger | **28 KB, smaller** (GQA: 2 KV heads) | 0 |
+| 2. KV cache | 2,539 tokens ≈ 3 requests | **71,680 tokens ≈ 93 requests** (17.5× at 4K context) | ½ (method right) |
+| 3. Capped, 64 users | (skipped) | 10.9 running, TTFT 18× worse, 68 preemptions | – |
+
+**½ / 2 attempted.**
+
+### Results
+**A.** Formula 112,304 tokens vs vLLM 71,680 (1,120 blocks × 64 = 1.91 GiB). vLLM's first-pass planner agrees with the formula: the squeeze log says it would have made `num_gpu_blocks=1758` = 112,512 tokens, within 0.2% of the prediction. vLLM 0.34's extensible KV cache then measures memory again **after warmup** and settles on 1,120 blocks.
+
+**C. Full KV cache** (512 → 256 tokens)
+| Users | req/s | TTFT p50 | TPOT p50 | ITL p99 | Running | KV max | Preempt |
+|---|---|---|---|---|---|---|---|
+| 4 | 0.80 | 373 ms | 18.2 | 20 | 3.9 | 4% | 0 |
+| 16 | 2.54 | 920 ms | 20.7 | 25 | 14.9 | 17% | 0 |
+| 64 | **5.23** | 1.4 s | 42.8 | **363** | 55.1 | 69% | 0 |
+
+**B. KV capped at 8,192 tokens**
+| Users | req/s | TTFT p50 | TPOT p50 | ITL p99 | Running | KV max | Preempt |
+|---|---|---|---|---|---|---|---|
+| 4 | 0.80 | 289 ms | 18.3 | 21 | 3.9 | 38% | 0 |
+| 8 | 1.47 | 553 ms | 19.1 | 21 | 7.7 | 76% | 0 |
+| 16 | 1.79 | 1.1 s | 21.3 | 108 | 10.4 | 100% | 6 |
+| 32 | 1.77 | 7.9 s | 22.0 | 131 | 10.6 | 100% | 24 |
+| 64 | **1.79** | **26.0 s** | **22.2** | 134 | **10.9** | 100% | **68** |
+
+### Notes (Claude)
+1. **The cap is a ceiling on the batch.** Once 16 users need more than 8,192 tokens, the number running stops at 10.7 (8,192 / 768) and throughput flattens at 1.79 req/s. Every extra user only adds queueing: TTFT p50 goes 1.1 s → 7.9 s → 26 s. The full cache keeps scaling to 55 running and 5.23 req/s (2.9× more).
+2. **TPOT is better when capped** (22 vs 43 ms at 64 users), because only 11 requests share each step. Running out of KV memory doesn't make the steps slower. It makes people wait to get in.
+3. **Up to 8 users, the two runs are identical:** 8 × 768 = 6,144 tokens < 8,192. KV capacity only matters once the batch would need more than you have.
+4. **ITL p99 of 334–363 ms with the full cache at 32+ users.** This is new compared to GPT-2. A step that carries a full prefill chunk (a few thousand prompt tokens) is **compute-bound** on a 1.5B model: about 2 × 1.5B × 2K ≈ 6 TFLOP ≈ 0.3 s on a 3050 (estimate). Every decode that rides in that step waits for it. Chunked prefill caps the spike. It can't remove it. Day 11 tunes the chunk size.
+5. **The extra memory over the 0.5 GB guess.** The log's accounting for the 6.8 GiB budget: weights 2.98 + non-torch (CUDA context etc.) 0.23 + CUDA graphs 0.43 + transient activations 0.42 + KV 1.91 = 5.97 GiB. The remaining ~0.8 GiB is probably what Windows already held (only 6.98 of 8 GiB was free at startup) plus allocator slack. On a headless server GPU this would mostly go to KV.
+
+### Questions
+1. Your predicted KV tokens vs vLLM's log: how far off, and which term of the formula was wrong (weights, overhead, GiB vs GB)?
+2. Grouped-query attention: what does it trade, and why does every modern serving model use it?
+3. In B, did the cap show up as **queueing** (TTFT) or as **slower steps** (TPOT)? Why that one?
+4. Why does PagedAttention waste < 1 block per request, while our Week 1 engine wasted (longest row − own length) per row?
+5. Preemption: vLLM frees a running request's KV and **recomputes** it later instead of copying it to CPU memory. When is recomputing cheaper than swapping?
+
+*Added (Claude):*
+1. Predicted 112,304 vs actual 71,680 tokens: 1.57× too high. **Weights were right** (2.98 GiB ≈ 3.2 GB vs our 3.08 GB). **GiB vs GB** actually goes the other way: 0.85 × 8 GiB = 7.3 GB, which would push the prediction *up*. **The overhead was wrong:** about 2 GiB in reality, not 0.5 GB (see note 5). The lesson: on a small GPU, "overhead" is not a rounding error. It's a third of what's left for KV.
+2. **GQA** makes groups of query heads (here 6) share one K/V head. The cost is a little attention quality, since there are fewer distinct keys and values per layer. The gain is a KV cache 6× smaller per token. That means 6× more concurrent requests or 6× longer contexts on the same GPU, and decode reads 6× less KV from memory each step (decode is memory-bandwidth-bound). In serving, KV memory is usually the limit, so every modern model uses GQA: Llama 3, Qwen, Mistral and Gemma.
+3. **Queueing.** vLLM only admits a request when its blocks fit. The cap therefore limits *how many run* (10.9), and everyone else waits before their first token: TTFT p50 is 26 s vs 1.4 s. The requests that do run share a *smaller* batch, so TPOT goes down (22 vs 43 ms). Preemptions show up only as a small tail: TPOT p99 44 ms and ITL p99 134 ms, which is the recompute work.
+4. PagedAttention gives out KV in **64-token blocks, on demand, as a request grows.** Only the request's last block is partly empty, so the waste is < 64 tokens (~32 on average, < 5% of 768). Nothing is reserved for tokens not yet generated. Our Week 1 engine kept one rectangular tensor. Every row was padded to the **longest** row, and the whole tensor was copied on each join. A 20-token request next to a 700-token one wasted 680 slots.
+5. Compare the time per token for each option (estimates, Qwen on this laptop):
+   - **Swap:** 28 KB out over PCIe, then back in. At ~10 GB/s that's ≈ 6 µs per token.
+   - **Recompute:** one prefill token is 2 × 1.5B = 3 GFLOP. At ~20 TFLOPS that's ≈ 150 µs per token.
+
+   So for a GQA model, swapping would actually be **faster** in raw time. Recompute wins when the GPU is fast relative to PCIe (an H100 does about 1,000 TFLOPS), when the KV per token is large (no GQA), or when the sequence is short. vLLM V1 still picks recompute for every model because it's **simpler and needs no extra resources**: no pinned CPU memory pool (the log even says pinned memory isn't available on WSL), no PCIe traffic competing with other copies, and nothing to keep in sync. If the KV cache is sized properly, preemption should be rare anyway (0 in run C).
+
+### Setup notes (Claude, Dec 1)
+- vLLM **0.34.0** with PyTorch 2.14 (CUDA 13.0) in `~/vllm-env`. Smoke test: GPT-2 up in 53 s; Qwen2.5-1.5B up in 65 s, answers "The capital of France is" → " Paris."
+- This version's defaults differ from the 2023 paper: **64-token KV blocks**, and **prefix caching on**. Days 8–9 turn prefix caching **off** (`--disable-prefix-caching`): the load generator's prompts are all "hello hello …", so with it on, vLLM would skip almost every prefill and the comparison would be unfair. Day 11 turns it back on, on purpose
+- Both smoke-test startup logs (KV cache size, max concurrency) are kept out of these notes until after your predictions

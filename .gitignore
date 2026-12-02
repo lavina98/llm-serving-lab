@@ -8,3 +8,4 @@ __pycache__/
 *.onnx
 models/
 hf_cache/
+vllm/logs/

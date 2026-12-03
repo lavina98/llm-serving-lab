@@ -8,8 +8,8 @@ Same load generator ([`../loadgen`](../loadgen/)), same SLO (TTFT ≤ 500 ms, TP
 
 | Day | Topic | Status |
 |---|---|---|
-| 8–9 | vLLM up; GPT-2 on vLLM vs our own engine. Then PagedAttention + KV cache math on Qwen2.5-1.5B (one sitting) | 🔄 |
-| 10 | Knobs: `max_num_seqs`, `gpu_memory_utilization`, CUDA graphs on/off (`enforce_eager`) | |
+| 8–9 | vLLM up; GPT-2 on vLLM vs our own engine. Then PagedAttention + KV cache math on Qwen2.5-1.5B (one sitting) | ✅ |
+| 10 | Knobs: `max_num_seqs`, `gpu_memory_utilization`, CUDA graphs on/off (`enforce_eager`) | ✅ |
 | 11 | Chunked prefill (`max_num_batched_tokens`, our Day 6 budget) + prefix caching | |
 | 12 | Observability: vLLM `/metrics`, Prometheus + Grafana, the 5 numbers to alert on | |
 | 13 | Write-up + Week 2 quiz | |
@@ -174,3 +174,146 @@ token = 2* 1536 * 2* 128 *2 /1024 = 1536 KB
 - vLLM **0.34.0** with PyTorch 2.14 (CUDA 13.0) in `~/vllm-env`. Smoke test: GPT-2 up in 53 s; Qwen2.5-1.5B up in 65 s, answers "The capital of France is" → " Paris."
 - This version's defaults differ from the 2023 paper: **64-token KV blocks**, and **prefix caching on**. Days 8–9 turn prefix caching **off** (`--disable-prefix-caching`): the load generator's prompts are all "hello hello …", so with it on, vLLM would skip almost every prefill and the comparison would be unfair. Day 11 turns it back on, on purpose
 - Both smoke-test startup logs (KV cache size, max concurrency) are kept out of these notes until after your predictions
+
+---
+
+## Day 10: vLLM's knobs (`day10.py`)
+
+Day 8 showed vLLM's decode step is 4× faster than ours (1.7 vs 6.8 ms on GPT-2) but couldn't say **why**. Day 9 showed KV memory caps how many requests run. Today you turn vLLM's knobs and measure what each one costs or buys:
+
+| Knob | Default here | What it trades |
+|---|---|---|
+| `--enforce-eager` | off (CUDA graphs on) | Graphs: one launch per step instead of ~200, for ~0.4 GiB of memory and slower startup |
+| `--max-num-seqs` | 256 | Max requests running at once. Fewer → faster steps, but the rest **queue** |
+| `--gpu-memory-utilization` | 0.9 (we use 0.85) | How much of the GPU vLLM may take. Everything above weights + overhead becomes KV cache |
+| `--max-num-batched-tokens` | 2,048 on this GPU | Tokens per step: the chunked-prefill chunk size (our Day 6 prefill budget). **Day 11** |
+
+**The decode-step model:** every step must read all the weights + every running request's KV from GPU memory. That reading time is the **floor**; no engine can go faster. Whatever is measured above the floor is overhead: **launch** (what CUDA graphs remove) + **other** (attention kernels, sampling, scheduler).
+```
+TPOT (eager) = floor + launch + other
+TPOT (graphs) = floor + other
+```
+
+### Tasks
+- [ ] Reading (~15 min): vLLM docs, [Optimization and Tuning](https://docs.vllm.ai/en/latest/configuration/optimization.html) (preemption, chunked prefill, `max_num_seqs`), and the [CUDA graphs section](https://pytorch.org/blog/accelerating-pytorch-with-cuda-graphs/) of the PyTorch blog (intro only)
+- [ ] **YOUR CODE**, in `day10.py` (~10 lines total; `python day10.py` runs the check first and stops if it fails):
+  - `decode_floor_ms()`: the memory roofline for one decode step
+  - `overhead_split()`: split a measured step into floor + launch + other
+  - `predict_queue_wait_s()`: Little's law for a closed loop with `max_num_seqs` slots (your queueing gap from Week 1)
+- [ ] Predictions (below), **before** running
+- [ ] `python day10.py` (~20 min, 8 vLLM restarts; plugged in)
+- [ ] Questions, "What I learned"
+
+### Predictions (before running)
+Setup facts. Memory bandwidth ~190 GB/s. GPT-2: 248 MB of weights, vLLM TPOT 1.7 ms at 1 user (Day 8). Qwen2.5-1.5B: 3.1 GB of weights, 28 KB KV/token, TPOT 18 ms at 4 users (Day 9). Day 9, 64 users, default settings: 55 running, TPOT 43 ms, TTFT p50 1.4 s.
+1. **A, 1 user, `--enforce-eager`:** GPT-2 TPOT ≈ __1.2_ ms (graphs: 1.7). Qwen TPOT ≈ _12__ ms (graphs: ~18). Which model gets the bigger **%** speedup from CUDA graphs, and why?
+quen because it has more weights so more kernel launches
+2. **A, memory floor at 1 user:** GPT-2 ≈ _3__ ms, Qwen ≈ __34_ ms. Which model is already closer to its floor with graphs?gpt because weight and time less
+3. **B, `max_num_seqs 8`, 64 users:** TPOT ≈ __1.5_ ms (better / worse than 43), TTFT p50 ≈ _2__ s, req/s higher / lower than the default? ttft higher because of queing ... tpot better because more requets
+4. **C, `gpu_memory_utilization 0.6`** (4.8 GiB): KV ≈ ___ tokens, or does vLLM refuse to start? (Day 9: weights 2.98 GiB, overhead ~2 GiB.) refuse no because no space left for kv actually
+
+*Fixed (Claude):*
+- **1.** Eager is **slower** than graphs. Turning graphs off can only add launch time, so both your numbers (1.2 < 1.7, 12 < 18) went the wrong direction. Actual: GPT-2 **5.7 ms** (3.5× slower than 1.6 with graphs), Qwen **16.5 ms** (only 1.03× slower than 16.0). The bigger % gain is **GPT-2's**, not Qwen's. Qwen does launch more kernels (28 layers vs 12). But each Qwen kernel reads a lot of weights, so the GPU is busy ~16 ms per step, and the CPU queues all the launches **while the GPU is still working** (launches are asynchronous). The launch time hides behind GPU work. GPT-2's GPU work is only 1.3 ms, so the GPU sits idle waiting for the CPU's next launch.
+- **2.** Floors: GPT-2 **1.34 ms**, Qwen **16.2 ms**. Yours were both ~2× high, maybe counted 2 bytes/param on top of byte counts that already include them. **Qwen** is the one at its floor: 16.0 ms measured vs 16.2 floor, i.e. 100% of the bandwidth (the floor uses 190 GB/s; the real figure is ~192). GPT-2 runs at 1.62 vs 1.34 = 1.2× its floor. A big model at batch 1 is purely memory-bound; a small one still has fixed per-step costs on top.
+- **3.** TPOT **19.9 ms**: better than 43 ✅ (only 8 rows per step). The reason is the opposite of yours, though: **fewer** requests per step, not more. 1.5 ms is below even Qwen's 16 ms floor. TTFT p50 **38.2 s**, not 2 s: this is the queueing gap again. **Your own `predict_queue_wait_s` said 35.6 s.** 64 users / 8 slots = 7 groups waiting × ~5 s each. req/s **lower**: 1.47 vs 5.29.
+- **4.** It **started**: 26,624 tokens (0.71 GiB), 35 Day 9 requests. Your reasoning followed my setup fact (2.98 + ~2 GiB > 4.8 GiB), but that ~2 GiB was misleading. About 0.8 GiB of it was Windows' memory, not vLLM's. vLLM's own overhead beyond weights is ~0.65 GiB at 0.6–0.7 (see note 4).
+
+### Predictions vs actual
+| # | Predicted | Actual | Score |
+|---|---|---|---|
+| 1 | eager GPT-2 1.2, Qwen 12 ms; Qwen gains more | **5.7 / 16.5 ms**; GPT-2 gains 3.5×, Qwen 1.03× | 0 |
+| 2 | floor GPT-2 3, Qwen 34 ms; GPT-2 closer | **1.34 / 16.2 ms; Qwen at its floor** | 0 |
+| 3 | seqs 8: TPOT 1.5 ms (better), TTFT 2 s | TPOT **19.9** (better ✅), TTFT **38.2 s**, req/s lower | ½ |
+| 4 | 0.6 refuses to start | **starts, 26,624 tokens** | ½ (followed my misleading overhead figure) |
+
+**1 / 4.**
+
+### Results
+**A. Where the decode step goes** (TPOT p50, ms; 64-token prompts → 256 tokens)
+| Model | Users | Floor | Graphs | Eager | Launch (graphs save) | Other | Speedup |
+|---|---|---|---|---|---|---|---|
+| GPT-2 | 1 | 1.34 | 1.62 | 5.66 | **4.04** | 0.28 | **3.5×** |
+| GPT-2 | 16 | 1.90 | 2.72 | 5.85 | 3.12 | 0.82 | 2.2× |
+| GPT-2 | 64 | 3.69 | 6.17 | 6.73 | 0.57 | 2.48 | 1.09× |
+| Qwen | 1 | 16.2 | 16.0 | 16.5 | **0.48** | ~0 | **1.03×** |
+| Qwen | 16 | 16.7 | 18.3 | 18.9 | 0.52 | 1.66 | 1.03× |
+| Qwen | 64 | 18.1 | 22.1 | 22.7 | 0.53 | 4.07 | 1.02× |
+
+**B. `max_num_seqs`** (Qwen, 64 users, 512 → 256)
+| max_num_seqs | Running | TPOT p50 | Your predicted wait | Measured TTFT p50 | req/s |
+|---|---|---|---|---|---|
+| 8 | 7.7 | 19.9 ms | 35.6 s | **38.2 s** | 1.47 |
+| 32 | 30.0 | 29.1 ms | 7.4 s | **8.7 s** | 3.90 |
+| 256 (default) | 55.4 | 42.4 ms | 0 | **1.4 s** | **5.29** |
+
+**C. `gpu_memory_utilization`** (Qwen)
+| Setting | Budget | vLLM's first estimate | KV it kept | KV tokens | Day 9 requests |
+|---|---|---|---|---|---|
+| 0.6 | 4.8 GiB | 1.36 GiB | 0.71 GiB | 26,624 | 35 |
+| 0.7 | 5.6 GiB | 2.16 GiB | 1.53 GiB | 57,344 | 75 |
+| 0.85 | 6.8 GiB | 3.36 GiB | 1.91 GiB | 71,680 | 93 |
+
+### Notes (Claude)
+1. **CUDA graphs matter when the CPU's launch time is longer than the GPU's work per step.** GPT-2 at 1 user: GPU 1.3 ms, CPU launches ~4 ms → graphs give 3.5×. Qwen: GPU 16 ms, launches hidden → 3%. This is also why our Week 1 GPT-2 engine was so overhead-bound: a small model makes launch costs show. On 70B models, graphs matter mostly at small batches and for latency-critical decode.
+2. **More users hide launches too.** GPT-2's speedup falls 3.5× → 2.2× → 1.09× from 1 to 64 users: the launch count per step stays the same, but each kernel does more work.
+3. **Little's law nailed B.** 35.6 vs 38.2 s and 7.4 vs 8.7 s: your one-line formula was within 7–15%. It runs slightly low because "service time" left out each request's prefill. At 256 slots it predicts 0 wait, but TTFT was 1.4 s. There, the queue is for **prefill compute**, not slots: 64 × 512 = 32K prompt tokens through a 2,048-token budget ≈ 16 steps × ~0.33 s. That's Day 11.
+4. **Utilization isn't linear on this laptop.** 0.6 → 0.7 added 0.8 GiB of budget and 0.82 GiB of KV (all of it). 0.7 → 0.85 added 1.2 GiB but only 0.38 GiB of KV. At 0.85 the budget runs into what's **physically free**: Windows holds ~1 GiB (6.98 of 8 GiB free at startup). On a headless Linux server the line would stay straight up to ~0.9+.
+5. **CUDA graphs cost memory:** GPT-2 eager got 3.47 GiB of KV vs 3.28 with graphs (0.17 GiB of graphs); on Qwen the graphs take 0.43 GiB. That's the trade in the knob table: on a tight GPU you could trade graphs for ~15k more Qwen tokens, which is only worth it for big models where graphs barely help.
+
+### Questions
+1. CUDA graphs: how many ms per step did they save on each model at 1 user? Why so different, when Qwen launches *more* kernels per step than GPT-2 (28 layers vs 12)? (Hint: launches are asynchronous.)
+2. Why does the gap between graphs and eager shrink (in %) as users go 1 → 64?
+3. B: how close was your Little's-law prediction to the measured TTFT? If it was off, which assumption broke (service time constant? prefill time? all slots always busy?)
+4. B: which `max_num_seqs` would you deploy for the Day 9 SLO (TTFT ≤ 500 ms, TPOT ≤ 50 ms), and what would you do if no setting met it?
+5. C: why can't vLLM just use 0.99 of the GPU? Name two things besides weights and KV that need GPU memory.
+
+*Added (Claude):*
+1. GPT-2 saves **4.0 ms** per step (5.7 → 1.6), Qwen **0.5 ms** (16.5 → 16.0). Launches are **asynchronous**: the CPU queues kernel after kernel while the GPU runs. On Qwen, each step's kernels keep the GPU busy ~16 ms (reading 3.1 GB of weights), which is longer than the CPU needs to launch them all, so the launch time disappears behind GPU work. On GPT-2 the GPU's work is 1.3 ms, but launching takes ~4 ms, so the GPU waits. **Graphs help when CPU launch time > GPU time per step**: small models, small batches.
+2. The number of launches per step is fixed (per layer, per op), but the GPU work per step grows with the batch (more KV to read, bigger matmuls). At 64 users GPT-2's GPU work is ~6 ms, enough to hide most launches: 1.09×.
+3. 35.6 vs 38.2 s (−7%) and 7.4 vs 8.7 s (−15%): close. Assumptions that broke: **service time left out prefill** (each 512-token prompt takes a share of a ~0.33 s chunk step before its first token), and slots don't free in neat waves. At 256 slots the model says 0, but **prefill** became the queue: 32K prompt tokens ÷ 2,048 per step ≈ 16 steps × ~0.33 s ≈ 5 s to clear the initial burst. Little's law is still the right first estimate. Then ask what else is a queue.
+4. **None of them meets the SLO** at 64 users with 512 → 256: goodput 0.01 / 0.03 / 0.33 req/s. TPOT was fine everywhere (< 50 ms). TTFT failed everywhere. Deploy **256** (most req/s and most goodput), but the real answer is that this GPU is **over capacity** at 64 users. Day 9 met the SLO at 4 users (TTFT 373 ms) and half met it at 8. Fixes beyond the knobs: **cap the load per GPU** (admission control / rate limiting, return 429 past ~5 users), **add replicas**, use a smaller or quantized model, prefix caching if prompts share a start (Day 11), and a smaller `max_num_batched_tokens` if ITL matters more than TTFT (Day 11).
+5. Because it's not only weights + KV. From the logs: **non-torch memory** (CUDA context, cuBLAS workspaces) 0.23 GiB, **CUDA graphs** 0.43 GiB, **activations** for the biggest step 0.42 GiB, plus allocator fragmentation, and on a desktop **other processes** (Windows held ~1 GiB here). If vLLM took 0.99, the first big step would OOM mid-serving instead of failing cleanly at startup. Common production practice: 0.9, and 0.95 on dedicated GPUs.
+
+---
+
+## Day 11: chunked prefill + prefix caching (`day11.py`)
+
+Two features that both attack **prefill**, the compute-bound part. On Qwen a 2,048-token chunk takes ~0.33 s (Day 9's 334 ms ITL spikes), so prefill is what hurts everyone else.
+
+**1. Chunked prefill: `--max-num-batched-tokens`** (default 2,048 on this GPU). This is your Day 6 prefill budget, with two differences: vLLM gives every running **decode its 1 token first**, then fills the rest of the budget with prompt tokens. It can also **cut a single long prompt into chunks** across several steps, which Day 6 couldn't do.
+```
+budget 512, 15 decoding, a 2,048-token prompt arrives:
+step 1: [15 decode][497 prompt]   step 2: [15][497]   step 3: [15][497]   step 4: [15][497]   step 5: [15][60]
+→ every step is short (decodes keep flowing), but the new prompt needs 5 steps before its first token
+```
+Small budget = smooth ITL for everyone running, slower TTFT for long prompts. Large budget = the reverse.
+
+**2. Prefix caching** (on by default; we had it off on Days 8–10). The KV of a **full 64-token block** is kept after a request finishes, under a hash of (previous block's hash, this block's tokens). A new prompt that starts with the same tokens (a system prompt, a few-shot template, chat history) **skips prefill** for those blocks.
+
+The load generator now sends prompts as **token ids**, not "hello hello …", so we control exactly what's shared:
+- A: unique prompts.
+- B: the same 1,536-token "system prompt" + 64 unique tokens.
+
+### Tasks
+- [ ] Reading (~15 min): vLLM docs, [Automatic Prefix Caching](https://docs.vllm.ai/en/latest/design/prefix_caching.html) (the hashing part), and the chunked prefill section of [Optimization and Tuning](https://docs.vllm.ai/en/latest/configuration/optimization.html)
+- [ ] **YOUR CODE**, in `day11.py` (~15 lines; `python day11.py` checks it first):
+  - `chunk_schedule()`: vLLM's chunked-prefill scheduling of one prompt (decodes first, the rest to prefill)
+  - `block_hashes()`: the hash chain over full blocks
+  - `cached_tokens()`: how many tokens of a new prompt hit the cache
+- [ ] Predictions (below), **before** running
+- [ ] `python day11.py` (~10 min, 5 vLLM restarts; plugged in)
+- [ ] Questions, "What I learned"
+
+### Predictions (before running)
+Setup facts. Qwen step ≈ 16 ms floor, or ~0.16 ms per prompt token when compute-bound (a 2,048-token step ≈ 330 ms). A: 16 users, half send 64-token prompts, half 2,048; 128 output tokens.
+1. **A, budget 512 vs 2,048:** ITL p99 ≈ ___ ms vs ___ ms. TTFT for long prompts: better / worse with 512?
+2. **A, budget 8,192:** ITL p99 ≈ ___ ms. Which of the 3 budgets gives the most req/s?
+3. **B, caching on, 1,536 shared + 64 unique:** hit rate ≈ ___%, TTFT p50 ≈ ___× faster than caching off.
+4. **B, caching on, all-unique prompts:** faster / same / slower than caching off? Why?
+
+### Questions
+1. Your predicted worst step vs the measured ITL p99 at each budget: where did the model break? (Hint: at 8,192, can two long prompts land in the same step?)
+2. Day 6's prefill budget vs vLLM's `max_num_batched_tokens`: what's the same, and what are the two differences?
+3. Why does prefix caching only reuse **full** blocks, and why a hash **chain**? What would go wrong if each block were hashed alone?
+4. The hit rate wasn't 1,536 / 1,600 = 96%. Why lower?
+5. Name two real traffic patterns where prefix caching pays off big, and one where it does nothing. Why can vLLM afford to turn it on by default?

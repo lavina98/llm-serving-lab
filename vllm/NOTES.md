@@ -10,7 +10,7 @@ Same load generator ([`../loadgen`](../loadgen/)), same SLO (TTFT ≤ 500 ms, TP
 |---|---|---|
 | 8–9 | vLLM up; GPT-2 on vLLM vs our own engine. Then PagedAttention + KV cache math on Qwen2.5-1.5B (one sitting) | ✅ |
 | 10 | Knobs: `max_num_seqs`, `gpu_memory_utilization`, CUDA graphs on/off (`enforce_eager`) | ✅ |
-| 11 | Chunked prefill (`max_num_batched_tokens`, our Day 6 budget) + prefix caching | |
+| 11 | Chunked prefill (`max_num_batched_tokens`, our Day 6 budget) + prefix caching | ✅ |
 | 12 | Observability: vLLM `/metrics`, Prometheus + Grafana, the 5 numbers to alert on | |
 | 13 | Write-up + Week 2 quiz | |
 
@@ -306,10 +306,48 @@ The load generator now sends prompts as **token ids**, not "hello hello …", so
 
 ### Predictions (before running)
 Setup facts. Qwen step ≈ 16 ms floor, or ~0.16 ms per prompt token when compute-bound (a 2,048-token step ≈ 330 ms). A: 16 users, half send 64-token prompts, half 2,048; 128 output tokens.
-1. **A, budget 512 vs 2,048:** ITL p99 ≈ ___ ms vs ___ ms. TTFT for long prompts: better / worse with 512?
-2. **A, budget 8,192:** ITL p99 ≈ ___ ms. Which of the 3 budgets gives the most req/s?
-3. **B, caching on, 1,536 shared + 64 unique:** hit rate ≈ ___%, TTFT p50 ≈ ___× faster than caching off.
-4. **B, caching on, all-unique prompts:** faster / same / slower than caching off? Why?
+1. **A, budget 512 vs 2,048:** ITL p99 ≈ _0.16__ ms vs _0.16__ ms. TTFT for long prompts: better / worse with 512? worse because need more cycles to complete a prefill
+2. **A, budget 8,192:** ITL p99 ≈ 0.16___ ms. Which of the 3 budgets gives the most req/s? highest buget one 8192
+3. **B, caching on, 1,536 shared + 64 unique:** hit rate ≈ _96__%, TTFT p50 ≈ _96__× faster than caching off.
+4. **B, caching on, all-unique prompts:** faster / same / slower than caching off? Why? same because nothing can reuse cache
+
+*Fixed (Claude):*
+- **1.** 0.16 ms is the cost **per prompt token**, not the gap between tokens. ITL ≈ the longest step ≈ budget × 0.16 ms: **109 ms** at 512 (model: 83) vs **349 ms** at 2,048 (model: 332). Long-prompt TTFT worse with 512 ✅: p99 3.2 s vs 2.7 s, because the prompt needs 5 steps instead of 2.
+- **2.** ITL p99 at 8,192 was **25 ms**, the lowest of the three. That's misleading: the **max was 1,429 ms**. With a big budget, several long prompts wait and then get prefilled **together** in one huge step (4 × 2,048 = 8,192 tokens ≈ 1.3 s). The stalls are rarer but much longer, so they fall in the top 1% and p99 doesn't see them. Most req/s: **2,048** (3.11), but all three are within 7% (2.90–3.11). Above ~100 tokens per step the GPU is compute-bound anyway, so the budget moves *latency* around, not throughput.
+- **3.** Hit rate **94%** ✅, very close to your 96% (the maximum is 1,536 / 1,600 = 96%). TTFT **4.3×** faster (1,042 → 242 ms), not 96×. A hit rate isn't a speedup. The 64 uncached tokens, waiting for the next step, and the first requests (which miss) still cost time. The bigger effects: **req/s 3.3×** (2.80 → 9.31), **TPOT 71 → 22 ms**, and SLO **0 → 75%**. Skipping prefill frees the GPU for everyone, not only for the request that hit.
+- **4.** ✅ **Same**: 1,033 vs 1,042 ms, 0% hits. Right reason. Hashing costs almost nothing.
+
+### Predictions vs actual
+| # | Predicted | Actual | Score |
+|---|---|---|---|
+| 1 | ITL 0.16 / 0.16 ms; long TTFT worse with 512 | ITL **109 / 349 ms**; long TTFT worse with 512 ✅ | ½ |
+| 2 | 8,192: ITL 0.16 ms; most req/s | ITL p99 25 ms but **max 1.4 s**; most req/s at **2,048** (all within 7%) | 0 |
+| 3 | hit 96%, TTFT 96× faster | hit **94%** ✅, TTFT **4.3×**, req/s 3.3× | ½ |
+| 4 | same, nothing to reuse | **same** (1,033 vs 1,042 ms) ✅ | 1 |
+
+**2 / 4**, your best so far in Week 2.
+
+### Results
+**A. Chunked prefill** (16 users, half 64-token prompts, half 2,048; 128 out)
+| Budget | Chunks for 2,048 | Predicted worst step | ITL p99 | **ITL max** | TTFT p50 | TTFT p99 | TPOT p50 | req/s |
+|---|---|---|---|---|---|---|---|---|
+| 512 | 5 | 83 ms | **109 ms** | 249 ms | **678 ms** | 3.2 s | 35.7 | 2.94 |
+| 2,048 | 2 | 332 ms | 349 ms | 355 ms | 1,045 ms | **2.7 s** | 32.5 | **3.11** |
+| 8,192 | 1 | 334 ms | 25 ms | **1,429 ms** | 2,105 ms | 4.2 s | **28.0** | 2.90 |
+
+**B. Prefix caching** (16 users, 1,536 shared + 64 unique tokens, 64 out)
+| | Hit rate | TTFT p50 | TTFT p99 | TPOT p50 | ITL p99 | req/s | SLO met |
+|---|---|---|---|---|---|---|---|
+| off, shared prompts | 0% | 1,042 ms | 4.4 s | 71.2 | 355 ms | 2.80 | 0% |
+| **on, shared prompts** | **94%** | **242 ms** | 752 ms | **21.6** | **37 ms** | **9.31** | **75%** |
+| on, unique prompts | 0% | 1,033 ms | 4.2 s | 71.1 | 352 ms | 2.82 | 0% |
+
+### Notes (Claude)
+1. **The budget sets the worst step, and your model got it right** for 512 and 2,048 (83 vs 109 ms, 332 vs 349 ms). It broke at 8,192 because it assumed one long prompt per step. With room for four, vLLM packs four.
+2. **Always look at the max (or p99.9), not just p99.** At 8,192, p99 said "25 ms, best of all" while users saw 1.4 s freezes. Rare-but-huge stalls are exactly what a percentile can hide.
+3. **The small budget also gave the best TTFT p50** (678 vs 2,105 ms). Half the traffic is short prompts, and a short prompt arriving behind a 1.4 s step waits for it. The 512 budget hurt only the long prompts' TTFT. Best overall here: **512–2,048**, depending on whether you care more about ITL or long-prompt TTFT.
+4. **Prefix caching is the biggest single win this week:** 3.3× req/s and SLO 0 → 75%, at zero cost when nothing is shared. It turned an overloaded GPU (Day 10: no setting met the SLO) into a mostly-working one, but only because the traffic shares a long prefix.
+5. Days 8–10 ran with prefix caching **off** on purpose. With "hello hello …" prompts it would have hit ~100% and hidden everything else.
 
 ### Questions
 1. Your predicted worst step vs the measured ITL p99 at each budget: where did the model break? (Hint: at 8,192, can two long prompts land in the same step?)
@@ -317,3 +355,10 @@ Setup facts. Qwen step ≈ 16 ms floor, or ~0.16 ms per prompt token when comput
 3. Why does prefix caching only reuse **full** blocks, and why a hash **chain**? What would go wrong if each block were hashed alone?
 4. The hit rate wasn't 1,536 / 1,600 = 96%. Why lower?
 5. Name two real traffic patterns where prefix caching pays off big, and one where it does nothing. Why can vLLM afford to turn it on by default?
+
+*Added (Claude):*
+1. 512: 83 predicted vs 109 measured; 2,048: 332 vs 349, close. The model ignores attention over the context and the decode rows' own cost, so it runs ~5–30% low. **8,192:** it predicted 334 ms (one long prompt), but the measured max was **1,429 ms**: about 4 long prompts in one step (model: 4 × 2,048 tokens ≈ 1.3 s). Those steps are rare (< 1% of token gaps), which is why p99 showed 25 ms.
+2. **Same:** a per-step token cap on prefill work, so that one step can't take forever. **Differences:** (a) vLLM puts the **decodes in the same step**, first, inside the budget. Our Day 6 prefill was a separate step that froze every decode. (b) vLLM **splits one prompt** across steps. Day 6 always took a whole prompt, so a 2,048-token prompt was always one 2,048-token step, whatever the budget.
+3. **Full blocks:** a partial block is still being filled by its owner, and the next tokens differ per request, so it isn't a finished, shareable unit. **Chain:** a token's K/V depends on **every token before it** (attention mixes them in at every layer). The same 64 tokens after a different prefix have different K/V. Hashing blocks alone would reuse the wrong KV and silently give wrong outputs. With the chain, a block's identity is its whole prefix.
+4. The maximum is 1,536 / 1,600 = 96%. All 16 users started at once, and the first step prefilled request 1 and part of request 2 **together**, before any system-prompt block existed, so both missed. Everyone after hit blocks that were cached **as soon as they were computed** (vLLM doesn't wait for the request to finish). About 2 misses out of 64: (62 × 1,536) / (64 × 1,600) ≈ 93%; measured 94%.
+5. **Pays off:** chatbots with a long system prompt; **multi-turn chat** (each turn resends the whole history); few-shot templates; agents re-sending the same tool specs every call; many questions over the same document (RAG). **Does nothing:** all-unique prompts (batch summarizing different documents), shared parts shorter than one 64-token block, or putting the shared part *after* unique content (only shared *starts* count). **Default-on** because it's nearly free: on/unique was 1,033 vs 1,042 ms. Hashing is cheap, and cached blocks only live in KV memory nobody is using; they're evicted (least recently used) when it's needed.

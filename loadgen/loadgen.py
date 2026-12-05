@@ -97,7 +97,7 @@ async def send_request(client: httpx.AsyncClient, url: str, wl: Workload) -> dic
                     break
                 if json.loads(data)["choices"][0].get("text"):
                     times.append(time.perf_counter())        # one streamed chunk = one token
-    except (httpx.HTTPError, json.JSONDecodeError) as e:
+    except (httpx.HTTPError, json.JSONDecodeError, KeyError, IndexError) as e:   # KeyError: an {"error": ...} chunk (server died mid-stream)
         return {"ok": False, "t_send": t_send, "error": repr(e)}
     if not times:
         return {"ok": False, "t_send": t_send, "error": "no tokens received"}

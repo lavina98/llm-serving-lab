@@ -1,0 +1,10 @@
+global:
+  scrape_interval: 1s          # production: 15-30s. 1s here because our experiment phases last ~1 minute
+  evaluation_interval: 1s      # how often alert rules are checked
+
+rule_files: [alerts.yml]       # written by day12.py from YOUR thresholds
+
+scrape_configs:
+  - job_name: vllm
+    static_configs:
+      - targets: ["host.docker.internal:8000"]   # vLLM in WSL, reached through Docker Desktop's host gateway

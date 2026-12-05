@@ -11,7 +11,7 @@ Same load generator ([`../loadgen`](../loadgen/)), same SLO (TTFT ≤ 500 ms, TP
 | 8–9 | vLLM up; GPT-2 on vLLM vs our own engine. Then PagedAttention + KV cache math on Qwen2.5-1.5B (one sitting) | ✅ |
 | 10 | Knobs: `max_num_seqs`, `gpu_memory_utilization`, CUDA graphs on/off (`enforce_eager`) | ✅ |
 | 11 | Chunked prefill (`max_num_batched_tokens`, our Day 6 budget) + prefix caching | ✅ |
-| 12 | Observability: vLLM `/metrics`, Prometheus + Grafana, the 5 numbers to alert on | |
+| 12 | Observability: vLLM `/metrics`, Prometheus + Grafana, the 5 numbers to alert on | ✅ |
 | 13 | Write-up + Week 2 quiz | |
 
 ---
@@ -362,3 +362,137 @@ Setup facts. Qwen step ≈ 16 ms floor, or ~0.16 ms per prompt token when comput
 3. **Full blocks:** a partial block is still being filled by its owner, and the next tokens differ per request, so it isn't a finished, shareable unit. **Chain:** a token's K/V depends on **every token before it** (attention mixes them in at every layer). The same 64 tokens after a different prefix have different K/V. Hashing blocks alone would reuse the wrong KV and silently give wrong outputs. With the chain, a block's identity is its whole prefix.
 4. The maximum is 1,536 / 1,600 = 96%. All 16 users started at once, and the first step prefilled request 1 and part of request 2 **together**, before any system-prompt block existed, so both missed. Everyone after hit blocks that were cached **as soon as they were computed** (vLLM doesn't wait for the request to finish). About 2 misses out of 64: (62 × 1,536) / (64 × 1,600) ≈ 93%; measured 94%.
 5. **Pays off:** chatbots with a long system prompt; **multi-turn chat** (each turn resends the whole history); few-shot templates; agents re-sending the same tool specs every call; many questions over the same document (RAG). **Does nothing:** all-unique prompts (batch summarizing different documents), shared parts shorter than one 64-token block, or putting the shared part *after* unique content (only shared *starts* count). **Default-on** because it's nearly free: on/unique was 1,033 vs 1,042 ms. Hashing is cheap, and cached blocks only live in KV memory nobody is using; they're evicted (least recently used) when it's needed.
+
+---
+
+## Day 12: observability, Prometheus + Grafana + alerts (`day12.py`, `observability/`)
+
+Days 8–11 measured vLLM **from the client** (the load generator). In production you don't control the clients; you only have what the server reports. vLLM exposes it at **`/metrics`**. **Prometheus** scrapes (fetches) that page every few seconds and stores every number as a time series. **Grafana** draws them. **Alert rules** watch them and page a human.
+
+```
+vLLM :8000/metrics  --scrape every 1 s-->  Prometheus :9090  --PromQL-->  Grafana :3000 (dashboards)
+   (WSL)                                     (Docker)          \-->  alert rules: "expr > threshold for N s" -> page
+```
+
+Three kinds of metric, and each needs different math:
+- **Gauge**: a value right now. `vllm:num_requests_waiting`, `vllm:kv_cache_usage_perc`. Plot it as it is.
+- **Counter**: a running total that only goes up. `vllm:generation_tokens_total`. The raw value means nothing ("4 million tokens since start"); you want **`rate()`**, the growth per second.
+- **Histogram**: vLLM doesn't send every TTFT. It counts them into **fixed buckets** (≤ 0.1 s, ≤ 0.25 s, ≤ 0.5 s …), each one a counter. Prometheus estimates p99 from the bucket counts with **`histogram_quantile()`**, so it's an *estimate* and can be wrong.
+
+The experiment is one 4-minute **incident** on Qwen, with Grafana live: normal traffic, an overload spike, recovery, then vLLM is killed. Afterwards, your functions run on the same raw data as Prometheus', and both are compared with the TTFTs the load generator actually measured.
+
+Setup: `observability/docker-compose.yml` (Prometheus + Grafana, dashboard provisioned). `day12.py` starts it if it isn't running. Prometheus reaches vLLM in WSL at `host.docker.internal:8000`. GPU metrics (NVIDIA's DCGM exporter) are skipped: DCGM doesn't support WSL2, and Days 8–11 already showed the GPU is busy.
+
+### Tasks
+- [ ] Reading (~25 min):
+  - Prometheus: [Metric types](https://prometheus.io/docs/concepts/metric_types/), and [Histograms and summaries](https://prometheus.io/docs/practices/histograms/), up to and including "Errors of quantile estimation"
+  - Prometheus: [Alerting rules](https://prometheus.io/docs/prometheus/latest/configuration/alerting_rules/) (what `for:` does)
+  - Google SRE book, [Monitoring Distributed Systems](https://sre.google/sre-book/monitoring-distributed-systems/): the four golden signals, and "symptoms vs causes"
+- [ ] **YOUR CODE**, in `day12.py` (~30 lines; `python day12.py` checks it first):
+  - `counter_rate()`: Prometheus' `rate()`, including counter resets
+  - `bucket_quantile()`: Prometheus' `histogram_quantile()`, interpolating inside a bucket
+  - `alert_fires()`: the pending → firing logic of `for:`
+  - **`ALERTS`**: pick `threshold`, `for_s` and `why` for 4 of the 5 alerts (VLLMDown is the worked example)
+- [ ] Predictions (below), **before** running
+- [ ] `python day12.py` (~8 min; plugged in, Docker Desktop running). Open **http://localhost:3000** while it runs and watch the incident happen
+- [ ] Questions, "What I learned"
+
+### Predictions (before running)
+Setup facts:
+- **Requests:** a 512-token prompt and 128 output tokens each.
+- **KV cache:** squeezed to 16,384 tokens, enough for about **25** requests (640 tokens each).
+- **At full batch,** the engine finishes about **5 req/s**.
+- **Step model** (Days 10–11): ~16 ms floor, plus ~0.16 ms per prompt token. Prefilling one 512-token prompt makes that step about 80–100 ms long, for every request in it.
+- **Phases:**
+
+| Phase | Time | Load |
+|---|---|---|
+| normal | 0–60 s | 1.5 req/s | 1.5*60 = 90
+| spike | 60–105 s | 8 req/s | 8 * 45 = 360
+| recovery | 105–195 s | 1.5 req/s | 1.5 * 90 = 135
+| outage | 195–225 s | vLLM killed |
+
+- **TTFT buckets** (seconds): … 0.25, 0.5, 0.75, 1, 2.5, 5, 7.5, 10, 20, 40, 80.
+- **ITL buckets** (seconds): … 0.05, 0.075, 0.1, 0.15, 0.2, 0.3, 0.4 …
+
+1. **Normal phase:** ITL p99 ≈ _100__ ms. Would an ITL alert at the SLO (50 ms) fire during *healthy* traffic? yes / no. Why?yes because above the SLO
+2. **Spike** (use the arrival rate and the 5 req/s capacity, not a gut guess):
+   - Queue length (`waiting`) when the spike ends at 105 s ≈ 0___
+   - Time when the queue is empty again ≈ _225__ s
+   - TTFT of a request that arrives at 104 s ≈ _8__ s
+3. **With your thresholds:** which alert fires first after the spike starts, and about how many seconds after 60 s? Which one clears last?
+   *(Claude, at your request, thresholds: waiting > 5, KV > 0.9, TTFT p99 > 0.5 s, ITL p99 > 0.2 s, all for 10 s.)* First: **QueueBacklog**, at about **+12 s** (the queue passes 5 within ~2 s, then the 10 s hold). Clears last: **TTFTSLOBreach**, at about **160 s**. The queue drains around 145 s, but the 15 s window still holds the slow TTFTs.
+4. **Histogram vs truth:** while the true TTFT p99 is around 12 s, Prometheus' estimate is higher / lower / about the same? By how much could it be off, at most? (Look at the bucket bounds around 12 s.)
+   *(Claude)* 12 s falls in the **10–20 s** bucket. Prometheus only knows "somewhere between 10 and 20" and interpolates, so the estimate can be anywhere from 10 to 20 s: off by up to **~8 s (~65%)**. My guess is **higher**, because the 99th rank sits near the top of the bucket, and the interpolation pushes it toward 20.
+
+
+*Code (Claude):* `counter_rate`: your reset handling was right. Fixed: divided by `end` instead of `end - start` (only works when the first sample is at t=0), and returned -0.0 with < 2 samples. `bucket_quantile`: your search was right. Fixed: interpolated with `upper` instead of the bucket width `(upper - lower)`, so every p99 was wrong; no +inf case (p99 = inf); 0/0 on an empty window; two names for one variable. `alert_fires` and the 4 `ALERTS` thresholds were written by Claude at your request. Also, `loadgen.py` crashed when vLLM died mid-stream (it sends an `{"error": ...}` chunk with no `choices`): it's now a failed request.
+
+*Fixed (Claude):*
+- **1.** ✅ ITL p99 **~92 ms** by Prometheus (the clients measured 117 ms) vs your 100: spot on. ✅ **Yes**, an ITL alert at 50 ms would fire in healthy traffic. The reason is more specific than "above the SLO": **every new prompt's prefill makes one ~90 ms step for everyone running**. At 1.5 req/s that happens every ~0.7 s, so more than 1% of token gaps are ~90 ms. The SLO is about TPOT (the *average* gap, ~20 ms here), not the worst gap. That's why the ITL alert was set at 0.2 s.
+- **2.** ❌ This is the queueing gap again. Arrivals are 8 req/s and the server finishes 5, so the queue **grows by 3 per second**:
+  ```
+  queue at 105 s   = (8 - 5) x 45 s                 = 135        measured 140
+  queue empty      = 105 + 135 / (5 - 1.5)          = 144 s      measured 142 s   (drains at capacity minus the new arrivals)
+  TTFT at 104 s    = 135 ahead of you / 5 per second = ~27 s      measured: spike TTFT p99 27.7 s (the last arrivals ARE the p99)
+  ```
+  You put 0 waiting, empty at 225 s and 8 s. Three lines of arithmetic got all three within 5%. Whenever arrivals > capacity, the queue grows by **(arrival − capacity) per second**. It never stays at 0.
+- **3.** *(Claude's thresholds and prediction.)* First: QueueBacklog **and** KVCacheNearlyFull together, at **+16 s** (predicted +12; the queue took ~6 s to pass 5, not 2). Last to clear: TTFTSLOBreach at **156 s** (predicted ~160) ✅. The ITL alert cleared 1 s before it.
+- **4.** *(Claude's.)* Both directions, not just higher. At 88 s: histogram 9.9 s, true 12.4 s (**lower**: the 99th rank fell just inside the 5–10 s bucket). At 91 s: histogram **19.7 s**, true 13.2 s (**+49%**: once the rank entered the 10–20 s bucket, interpolation pushed it near the top). Then, from 105 to 150 s, the true p99 was 20–27 s, but those values sit in the **20–40 s** bucket, so Prometheus said **~38 s**. Wide buckets = big errors.
+
+### Predictions vs actual
+| # | Predicted | Actual | Score |
+|---|---|---|---|
+| 1 | ITL p99 100 ms; yes, fires in healthy traffic | **~92 ms** (clients: 117); yes ✅ | 1 |
+| 2 | queue 0 at 105 s; empty at 225 s; TTFT at 104 s = 8 s | **140**; empty at **142 s**; **~27 s**. Little's law: 135 / 144 s / 27 s | 0 |
+| 3 | *(Claude)* QueueBacklog first at +12 s; TTFT clears last at ~160 s | Queue + KV at **+16 s**; TTFT cleared last at **156 s** | – |
+| 4 | *(Claude)* higher, up to ~8 s off | **both directions**: −2.5 s, +6.5 s; ~38 vs 20–27 s in the 20–40 s bucket | – |
+
+**1 / 2** of yours. Prediction 1 was a real read of the Day 11 step model. Prediction 2 is the same miss as Day 10 (gut guess, when the formula was right there).
+
+### Results
+**What the clients saw**
+| Phase | Sent | Failed | TTFT p50 | TTFT p99 | ITL p99 |
+|---|---|---|---|---|---|
+| normal (1.5 req/s) | 90 | 0 | 140 ms | 8.1 s* | 117 ms |
+| spike (8 req/s) | 360 | 0 | **17.0 s** | **27.7 s** | 338 ms |
+| recovery (1.5 req/s) | 135 | **19**† | 142 ms | 25.3 s* | 238 ms |
+
+\* the last normal requests queued behind the spike; the first recovery requests arrived into a 140-deep queue. † Poisson arrivals ran a few seconds into the outage, plus requests in flight when vLLM was killed.
+
+**Alerts** (seconds since the start; spike 60–105 s, outage 195–225 s)
+| Alert | Rule | Fired → cleared (Prometheus) | Your `alert_fires` |
+|---|---|---|---|
+| VLLMDown | down for 5 s | 203 → 231 | same |
+| QueueBacklog | waiting > 5 for 10 s | 76 → 141 | same |
+| KVCacheNearlyFull | KV > 0.9 for 10 s | 76 → **96** | 76 → **89** |
+| TTFTSLOBreach | p99 > 0.5 s for 10 s | 78 → 156 | same |
+| ITLSLOBreach | p99 > 0.2 s for 10 s | 79 → 156 | 79 → 155 |
+
+**Your math vs Prometheus':** `counter_rate` vs `rate()` median error 4.1% (Prometheus extrapolates to the window's edges). `bucket_quantile` vs `histogram_quantile()` **0.0%**: same algorithm. Histogram p99 vs the true p99: median error **29%**, worst **96%**.
+
+### Notes (Claude)
+1. **Little's law ran the whole incident.** Queue growth = (arrival − capacity) × time, and drain = queue ÷ (capacity − arrival). Both landed within 5%. You can predict an incident's size from two numbers before it happens.
+2. **The KV alert cleared at 89–96 s while the cache stayed 85–100% full until 140 s.** The usage *saw-tooths*: whenever a few requests finish, it dips to ~0.86 for one second. Each dip resets `for:`, and it never stayed above 0.9 for 10 s in a row again. The alert said "fixed" during the worst of the incident. Fix: alert on `avg_over_time(...[30s]) > 0.9`, or `min_over_time`. Your function and Prometheus disagreed (89 vs 96) because they sampled the dips at slightly different instants.
+3. **A histogram p99 is only as good as its buckets.** vLLM's TTFT buckets jump 10 → 20 → 40 s. A true p99 of 25 s showed as 38 s. For an *alert* that's fine (both are way above 0.5 s). For a *dashboard* number you quote to someone, it's misleading. The resolution is good where the buckets are dense (0.1–1 s), which is where the SLO lives.
+4. **Every alert fired 16–19 s after the spike began**, though the queue was growing from the first second: about 6 s to cross the threshold, the 10 s `for:`, then the 15 s `rate()` window for the latency ones. Detection always lags. In production, with 5 min windows and `for: 5m`, that's ~10 minutes of users suffering before anyone is paged.
+5. **Order of signals:** queue and KV (causes) moved first, then the latency (symptoms). The queue is the earliest honest signal of overload, and also the clearest: it's 0 when healthy, and anything above 0 sustained means demand > capacity.
+
+### Questions
+1. Name one **gauge**, one **counter** and one **histogram** from vLLM's `/metrics`. Why can't you alert on a counter's raw value? What did your `counter_rate()` do about restarts, and why does that matter for a server that gets redeployed?
+2. Prometheus' p99 vs the true p99: give **two** reasons they differ. When would you choose different bucket bounds, and what does each extra bucket cost?
+3. What does `for:` buy you, and what does it cost? Did any of your alerts **flap** (fire, clear, fire again) or clear while the problem was still going on? What would fix that?
+4. The SRE book says: page on **symptoms**, not causes. Sort your 5 alerts into symptoms (users feel it) and causes (why it's happening). Which would you page someone at 3 a.m. for, and which would you only put on the dashboard?
+5. The queue is the earliest warning sign. With Little's law, write a PromQL expression for "a request arriving now will wait about this many seconds", using `vllm:num_requests_waiting` and the finish rate. Would that make a better alert than "waiting > N"? Why?
+
+*Added (Claude, at your request):*
+1. **Gauge:** `vllm:num_requests_waiting`, `vllm:kv_cache_usage_perc` (a value right now, can go up or down). **Counter:** `vllm:generation_tokens_total`, `vllm:num_preemptions_total` (only goes up). **Histogram:** `vllm:time_to_first_token_seconds` (`_bucket`, `_sum`, `_count`). A counter's raw value is "everything since the process started". 4 million tokens could mean a busy hour or a quiet month, and it only grows, so any threshold is eventually crossed. You alert on its **rate**. **Restarts:** after a redeploy the counter goes back to 0. Without reset handling, rate() would see a huge negative jump (−4 million tokens). `counter_rate()` treats a drop as "restarted from 0 and counted up to the new value". This matters because servers get redeployed all the time. Every deploy would otherwise produce a fake crash on every graph.
+2. (a) **Buckets:** Prometheus only knows how many observations fell between two bounds, and assumes they're spread evenly. A real p99 of 25 s in the 20–40 s bucket reads as ~38 s. (b) **Different windows and clocks:** the histogram counts by when vLLM *recorded* the first token, and averages over a 15 s `rate()` window that Prometheus extrapolates. The truth line uses when the *client* got it, including HTTP time. Also, the p99 of ~20 requests in a window is basically "the slowest one". **Choose different bounds** when your SLO isn't where the buckets are dense. For example, with a 2 s TTFT SLO, add 1.5 and 3. The 10/20/40 jumps matter only if you need exact numbers there. **Cost:** each bucket is one more time series, per label combination (model, engine, instance…). 20 buckets × 50 pods × 5 models = 5,000 series for one metric. Storage and query cost grow with series count, so add buckets where decisions are made.
+3. `for:` **buys** fewer false pages: a single slow scrape or one 90 ms step doesn't wake anyone. It **costs** detection delay: here, 10 s on top of crossing the threshold, and in production `for: 5m` = 5 more minutes of users suffering. **Yes:** KVCacheNearlyFull cleared at 89–96 s while the cache was still ~97% full until 140 s. Its saw-tooth dips each reset the timer, so it never re-fired. **Fix:** smooth before comparing (`avg_over_time(vllm:kv_cache_usage_perc[30s]) > 0.9`), or `keep_firing_for: 1m` (Prometheus 2.42+), which keeps it firing through short dips.
+4. **Symptoms** (users feel them): **TTFTSLOBreach**, **ITLSLOBreach**, **VLLMDown** (every request fails). **Causes** (why): **QueueBacklog**, **KVCacheNearlyFull**. **Page at 3 a.m.:** the symptoms, VLLMDown and TTFT/ITL SLO breaches. Those mean users are hurting right now, whatever the reason. **Dashboard** (or a low-urgency ticket): queue and KV. They explain *why*, and they can be high without users hurting (a short burst the server absorbs). One exception: a **sustained** queue is the earliest warning, so a slow-burn ticket on "queue > 0 for 10 min" is reasonable. You debug a page by looking at the cause panels.
+5. Little's law: wait ≈ queue length ÷ how fast requests leave the queue:
+   ```
+   sum(vllm:num_requests_waiting) / clamp_min(sum(rate(vllm:request_success_total[1m])), 0.1)
+   ```
+   (`clamp_min` stops a division by zero when nothing is finishing, for example when the server is stuck.) At the peak here: 140 ÷ ~4.8 req/s ≈ **29 s**, and the clients measured 27.7 s. **A better alert than "waiting > N":** it's in **seconds**, the unit of the SLO, so "predicted wait > 0.5 s" means one thing on every server. "Waiting > 20" is a disaster on a slow server and nothing on one that finishes 50 req/s. It also fires *before* the TTFT histogram does, because the histogram only records a TTFT once the request finally gets its first token, which is ~28 s too late here.
+

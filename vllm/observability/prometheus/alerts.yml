@@ -1,0 +1,30 @@
+# Written by day12.py from ALERTS. Edit thresholds there, not here.
+groups:
+  - name: vllm
+    interval: 1s
+    rules:
+      - alert: VLLMDown
+        expr: (up{job="vllm"} == bool 0) > 0.5
+        for: 5s
+        labels: {severity: page}
+        annotations: {summary: "Prometheus couldn't scrape vLLM: 1 = down. 5 s so one slow scrape doesn't page; prod: 1-2 min"}
+      - alert: QueueBacklog
+        expr: (sum(vllm:num_requests_waiting)) > 5
+        for: 10s
+        labels: {severity: page}
+        annotations: {summary: "Healthy load never queues (waiting = 0). > 5 for 10 s = arrivals beat capacity, not one burst. (Claude's pick)"}
+      - alert: KVCacheNearlyFull
+        expr: (max(vllm:kv_cache_usage_perc)) > 0.9
+        for: 10s
+        labels: {severity: page}
+        annotations: {summary: "Above 90% new requests wait for blocks and running ones get preempted. (Claude's pick)"}
+      - alert: TTFTSLOBreach
+        expr: (histogram_quantile(0.99, sum by (le) (rate(vllm:time_to_first_token_seconds_bucket[15s])))) > 0.5
+        for: 10s
+        labels: {severity: page}
+        annotations: {summary: "The TTFT SLO itself: p99 over 0.5 s for 10 s means users are waiting. (Claude's pick)"}
+      - alert: ITLSLOBreach
+        expr: (histogram_quantile(0.99, sum by (le) (rate(vllm:inter_token_latency_seconds_bucket[15s])))) > 0.2
+        for: 10s
+        labels: {severity: page}
+        annotations: {summary: "NOT the 50 ms SLO: every prefill makes a ~100 ms step even when healthy, so 50 ms would page all day. 0.2 s = streaming visibly stutters. (Claude's pick)"}

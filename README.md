@@ -9,7 +9,7 @@ It continues [ml-fundamentals](https://github.com/lavina98/ml-fundamentals), whi
 | Week | Focus | Status |
 |---|---|---|
 | 1 | [Build a tiny serving engine](engine/): load generator, naive server → static batching → continuous batching, on GPT-2 ([results](engine/README.md)) | ✅ |
-| 2 | vLLM: PagedAttention, KV cache capacity, scheduler settings, chunked prefill, prefix caching, Prometheus + DCGM metrics | |
+| 2 | [vLLM](vllm/): vs our engine, KV cache math, CUDA graphs and scheduler knobs, chunked prefill, prefix caching, Prometheus + Grafana alerts, on Qwen2.5-1.5B ([results](vllm/README.md)) | ✅ |
 | 3 | Quantization (AWQ/GPTQ int4) and NVIDIA Triton (dynamic batching, vLLM backend) | |
 | 4 | Production-style: gateway with admission control, Docker Compose stack, Helm chart, architecture diagram, final benchmarks | |
 
@@ -17,6 +17,7 @@ It continues [ml-fundamentals](https://github.com/lavina98/ml-fundamentals), whi
 
 ```
 engine/      Week 1: my own serving engine (request anatomy, naive / static / continuous batching)
+vllm/        Week 2: vLLM experiments (Days 8-12) + observability/ (Prometheus + Grafana stack)
 loadgen/     load generator used by every benchmark (closed / open loop, TTFT / TPOT / ITL percentiles, goodput) + mock server
 ```
 

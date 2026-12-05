@@ -12,7 +12,7 @@ Same load generator ([`../loadgen`](../loadgen/)), same SLO (TTFT ≤ 500 ms, TP
 | 10 | Knobs: `max_num_seqs`, `gpu_memory_utilization`, CUDA graphs on/off (`enforce_eager`) | ✅ |
 | 11 | Chunked prefill (`max_num_batched_tokens`, our Day 6 budget) + prefix caching | ✅ |
 | 12 | Observability: vLLM `/metrics`, Prometheus + Grafana, the 5 numbers to alert on | ✅ |
-| 13 | Write-up + Week 2 quiz | |
+| 13 | Write-up + Week 2 quiz | ✅ |
 
 ---
 
@@ -496,3 +496,39 @@ Setup facts:
    ```
    (`clamp_min` stops a division by zero when nothing is finishing, for example when the server is stuck.) At the peak here: 140 ÷ ~4.8 req/s ≈ **29 s**, and the clients measured 27.7 s. **A better alert than "waiting > N":** it's in **seconds**, the unit of the SLO, so "predicted wait > 0.5 s" means one thing on every server. "Waiting > 20" is a disaster on a slow server and nothing on one that finishes 50 req/s. It also fires *before* the TTFT histogram does, because the histogram only records a TTFT once the request finally gets its first token, which is ~28 s too late here.
 
+
+---
+
+## Day 13: Write-up + Week 2 quiz
+
+- [x] [`README.md`](README.md): vLLM vs our engine, what each lever was worth, the sizing formulas, the knobs table, alerts. Root README updated
+- [x] Week 2 quiz (Dec 5, answered by voice, no notes): **4.5 / 10** (Week 1: 6.75)
+- [ ] "What I learned" for Days 8–12
+
+### Quiz
+1. **KV math.** Llama-3-8B: 32 layers, 8 KV heads, head_dim 128, bf16. KV bytes per token? On a 24 GB GPU at `gpu_memory_utilization` 0.9, with 16 GB of weights and ~2 GB of other overhead: how many KV tokens, and how many 2,000-token requests can run at once?
+2. **Closed loop, slots.** 100 users, `max_num_seqs` 20, each request takes 4 s once it's running. TTFT p50 ≈ ? (formula, then the number)
+3. **Overload.** The server finishes 10 req/s. Traffic is 14 req/s for 2 minutes, then drops to 6 req/s. Queue length at the end of the 2 minutes? How long until the queue is empty? Roughly how long does the last request of the spike wait?
+4. **Bursts.** Open loop at 60% of capacity: nothing is overloaded, yet TTFT p99 is ~10× the p50. Why? Describe what the p99 request experienced.
+5. **CUDA graphs.** Why 3.5× faster decode on GPT-2 but only 1.03× on Qwen-1.5B? When would you run with `--enforce-eager` on purpose?
+6. **KV pressure.** What is a preemption? When we capped the KV cache at 8,192 tokens, TPOT got *better* (43 → 22 ms) while TTFT got 18× worse. Explain both.
+7. **On-call.** Users say streaming "freezes for about a second now and then". The dashboard's ITL p99 is 30 ms, looks fine. What's probably happening, what do you check, which knob do you turn, and what does it cost?
+8. **Prefix caching.** Your product sends a 3,000-token system prompt + the chat history. A teammate adds "User: {name}, date: {today}" at the **very top** of the system prompt. What happens to the hit rate and TTFT, and why? What's the fix?
+9. **Alerting.** You get 4 alerts to design for vLLM in production. Which two page a human at 3 a.m., which two are dashboard-only, and why? Why did our KV alert clear while the cache was still 97% full?
+10. **Histogram.** TTFT buckets ≤ 0.5, ≤ 1, ≤ 2.5, ≤ 5 s. In one window: 90 requests ≤ 0.5, 96 ≤ 1, 99 ≤ 2.5, 100 ≤ 5. What does Prometheus report as p95 and p99? Could the true p99 be 1.1 s?
+
+### Quiz results
+| # | Topic | Score | What was missing |
+|---|---|---|---|
+| 1 | KV math, Llama-3-8B on 24 GB | 1 | ✅ 128 KiB/token, 3.6 GB → 29,491 tokens. Round **down**: 14 requests, not 15 (a request can't run with 70% of its KV) |
+| 2 | 100 users, 20 slots, 4 s each | ¼ | Multiplied by 20 as if a batch ran one request at a time (240 s). The 20 run **together**: a batch takes 4 s. Throughput 20/4 = 5 req/s, cycle 100/5 = 20 s, wait = 20 − 4 = **16 s** = 4 × (100/20 − 1) |
+| 3 | Overload 14 vs 10 req/s for 2 min, then 6 | ½ | Queue 480 ✅. Drain at **10 − 6 = 4/s** → 120 s (empty at 4 min). Last spike request: 480 ahead ÷ **10/s** = **48 s** (newcomers queue behind it, so the full rate counts) |
+| 4 | Bursts: p99 ≫ p50 at 60% load | 0 | **Third miss.** Said "a long prompt". Random arrivals **clump**: most find the server idle (p50), the one landing right behind 4 others waits for all of them (p99). 60% busy on average, 300% busy for a second |
+| 5 | CUDA graphs 3.5× vs 1.03× | ¾ | Mechanism ✅. Missing when to pick eager: more KV on a tight GPU with a big model (graphs ~0.4 GiB, ~3% gain), faster startup, debugging |
+| 6 | Preemption; capped KV: TPOT better, TTFT worse | ¾ | Both effects ✅ (fewer rows per step; the rest queue). Preemption: when KV runs out **mid-generation**, vLLM frees a **running** request's blocks (the newest) and sends it back to the queue. It's **recomputed** later: wasted prefill work |
+| 7 | "Freezes ~1 s", ITL p99 30 ms looks fine | ½ | Prefill direction ✅. Missing: **p99 hides rare huge stalls** (Day 11: p99 25 ms, max 1.4 s). Check **ITL max / p99.9** and `max_num_batched_tokens` (someone raised it, so several long prompts land in one step). Knob: **lower** it. Cost: long prompts' TTFT goes up |
+| 8 | Name/date at the top of the system prompt | ½ | ✅ Date breaks reuse across days, name breaks reuse across users. Missing: the hash **chain**. Because it's the **first** block, *every* block after it misses too: all 3,000 tokens get prefilled (~0.5 s TTFT) for every new user. Fix: **move** name/date to the **end** of the system prompt; no need to remove them |
+| 9 | Which 2 page, which 2 dashboard; KV alert clearing | ¼ | Vague, no sorting. **Page on symptoms:** server down, TTFT/ITL SLO breach. **Dashboard (causes):** queue, KV usage. KV cleared because its saw-tooth dips below 0.9 **reset `for:`** → use `avg_over_time` |
+| 10 | Histogram p95 / p99 | 0 | Skipped. p95: rank 95, bucket 0.5–1 (90 below, 6 inside) → 0.5 + 0.5 × 5/6 = **0.92 s**. p99: rank 99, bucket 1–2.5 (96 below, 3 inside) → 1 + 1.5 × 3/3 = **2.5 s**. True p99 **could be 1.1 s**: the 3 in that bucket might all be 1.1 s, and Prometheus assumes they're spread evenly |
+
+**Pattern:** KV math and GPU mechanics are now solid (Q1, Q5, Q6). **Queueing is still the gap** (Q2–Q4 = ¾ of 3): multiplying instead of asking "how many are ahead of me, how fast does the line move", and bursts missed for the third time. Alerting/histograms were new on Day 12 → crash course given.

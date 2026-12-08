@@ -10,7 +10,7 @@ Same load generator, same SLO (TTFT ≤ 500 ms, TPOT ≤ 50 ms), same laptop (RT
 | Day | Topic | Status |
 |---|---|---|
 | 14 | int4 on Qwen2.5-1.5B: bf16 vs AWQ vs GPTQ. Memory, KV freed, speed at 1/16/64 users, quality, queueing | ✅ |
-| 15 | Qwen2.5-**7B**-AWQ on 8 GB: does it fit, how much KV is left, 7B-int4 vs 1.5B-bf16 (speed vs quality) | |
+| 15 | Qwen2.5-**7B**-AWQ on 8 GB: does it fit, how much KV is left, 7B-int4 vs 1.5B (speed vs quality, scored on GSM8K + ARC) | ✅ |
 | 16 | **SGLang** vs vLLM on Qwen2.5-1.5B: same loadgen workloads (Days 8/11), RadixAttention vs vLLM's prefix caching on multi-turn chat and shared prefixes | |
 | 17 | Triton: a MiniLM encoder (ONNX), no batching vs dynamic batching, `perf_analyzer` | |
 | 18 | Triton knobs: `max_queue_delay`, preferred batch sizes, instance groups; vs a plain FastAPI server | |
@@ -127,5 +127,115 @@ fp16 control (bf16 weights computed in fp16): perplexity 13.01 / 5.70 (+0.07%), 
    - **First check:** task accuracy, bf16 vs int4, on our own eval set + one public benchmark. Ship only if the drop is within budget.
 
 **Score ~2.25 / 5.** Mechanism questions (Q3) are solid now. Gaps: doing the arithmetic for Q2 (you had the formula from Day 9), and how to *evaluate* quality (Q4).
+
+### What I learned
+
+---
+
+## Day 15: a 7B model on an 8 GB GPU (`day15.py`)
+
+Day 14 showed that int4 makes a 1.5B model faster and leaves more room for KV. The other way to use int4 is to fit a **bigger, smarter** model in the same GPU. Qwen2.5-**7B**-Instruct is 5× the parameters of the 1.5B. In bf16 it would need ~15 GB, so it can't fit on this GPU at all. In AWQ int4 it might just squeeze in. Today asks:
+1. **Does it fit, and what's left for the KV cache?** Box math again: budget − weights − overhead = KV.
+2. **How fast is it,** and how many users can share it?
+3. **Is it actually better?** Day 14 compared outputs, but a different answer isn't a wrong one. Today scores **right/wrong** on real benchmark questions.
+4. **Which model would you ship,** for which product?
+
+### Setup (done by Claude)
+- `Qwen/Qwen2.5-7B-Instruct-AWQ` (5.58 GB download) is in WSL `~/models/`. The 1.5B bf16 and AWQ models are from Day 14
+- `evals/`: the first 100 test questions of **GSM8K** (grade-school math word problems, numeric answers, [MIT license](https://huggingface.co/datasets/openai/gsm8k)) and of **ARC-Challenge** (science multiple choice A–D, [CC BY-SA 4.0](https://huggingface.co/datasets/allenai/ai2_arc)). Every model gets the same questions, greedy, scored by your `extract_number` / `extract_choice`
+- Flags as on Day 14: `--gpu-memory-utilization 0.85 --max-model-len 4096 --max-num-seqs 64 --disable-prefix-caching`. The run first starts the 7B with exactly these flags and records what happens. Then it starts it again with one extra flag, `--kv-cache-memory-bytes` (0.8 GiB), which sets the KV cache size by hand. Claude checked that this size survives 64 users and 3,000-token prompts without running out of memory
+- **fp8 KV cache: tried, and left out (Dec 8).** `--kv-cache-dtype fp8` stores K/V in 1 byte instead of 2. With `ninja` installed and the CUDA 12.6 compiler on the PATH, FlashInfer compiled its fp8 kernels (~2 min, once) and the 7B started with **29,952 KV tokens, exactly 2×**. Under load it looked *better*: 64 users ran 59.8 at once (not 47), **0 preemptions**, 3.45 req/s instead of 2.77. **But the text was garbage:** "The first glass glass glass costs $5 ... price,,,,,,". GSM8K fell from 89% to **6%**, ARC to 71%. `fp8_e5m2` (wider range, less precision) was worse: 2%. The Triton attention backend refused outright: *"native FP8 (fp8e4nv) requires SM89+"*. The RTX 3050 is Ampere (SM86), and FP8 hardware arrived with Ada/Hopper (RTX 40xx, L4, H100). On SM86, FlashInfer falls back to an emulated path, and here it ran but produced wrong numbers. **Lesson: the server started, the metrics looked great, and the answers were broken. Only a right/wrong eval caught it.** That's why part C exists
+
+### Tasks
+- [ ] Read (~25 min):
+  - [vLLM docs: Conserving memory](https://docs.vllm.ai/en/latest/configuration/conserving_memory/): the knobs that trade features for memory
+  - [Adding Error Bars to Evals](https://arxiv.org/abs/2411.00640) (Evan Miller, 2024): the abstract and the intro. Why "model A scored 62%, model B 58%" may mean nothing
+  - [GSM8K](https://huggingface.co/datasets/openai/gsm8k): the dataset card, and look at 2–3 questions in `evals/gsm8k_test_100.jsonl`
+- [ ] Predictions (below), **before** running
+- [ ] TODO in `day15.py` (~20 lines total, each has a check): `max_running()`, `extract_number()`, `extract_choice()`, `accuracy_ci()`
+- [ ] Plugged in, Best performance; `cd quant` → `python day15.py` (~15 min)
+- [ ] Questions, "What I learned"
+
+### Predictions (before running)
+Setup facts:
+- Qwen2.5-7B: 28 layers, hidden 3,584, 28 query heads, **4 KV heads**, head_dim 128, MLP 18,944, vocab 152,064. **7.6 B params** = 6.53 B in Linear layers (int4) + the embedding table (0.545 B) + a **separate** `lm_head` of the same size (`tie_word_embeddings: false`), both 16-bit. AWQ int4 with **group size 128** (its `config.json`: `"bits": 4, "group_size": 128`), same as Day 14
+- Day 14's box: budget 0.85 × 8 = **6.8 GiB**. With the 1.5B, everything that wasn't weights or KV (CUDA context, activations, CUDA graphs) took **~1.6 GiB**. Windows itself holds ~1 GiB of this GPU (6.98 of 8 GiB free at startup)
+- vLLM refuses to start unless the KV cache can hold at least **one** request of `max_model_len` (4,096 tokens)
+- Day 14, 64 → 256 tokens: 1.5B-AWQ TPOT 6.8 ms at 1 user, 18.1 ms at 64 users; 1.5B-bf16 16.0 ms at 1 user
+
+1. **Weights:** the 7B in vLLM ≈ ___ GiB (use your Day 14 `weight_bytes`: which params are int4, which stay 16-bit?).
+2. **Day 14's flags:** KV bytes per token for the 7B = ___ KB (2 × layers × KV heads × head_dim × 2). KV memory left = 6.8 − weights − 1.6 ≈ ___ GiB. Does that hold one 4,096-token request (= ___ GiB)? Will it start?
+3. **With the KV cache set to 0.8 GiB:** ≈ ___ tokens → `max_running` for 320-token requests (64 + 256) = ___ at once.
+4. **Speed at 1 user:** memory floor = weights ÷ 190 GB/s ≈ ___ ms. Will the 7B's TPOT be above or below that floor? (Think about which weights a decode step actually reads.)
+5. **Queueing, 64 users:** with ___ slots (your #3), each request running for 256 × TPOT ≈ ___ s, how long does a request wait before it starts? (How many are ahead of it, and how fast does the line move? Your Day 10 `predict_queue_wait_s`.) Will there be preemptions?
+6. **Quality:** GSM8K % for 1.5B-bf16 ___, 1.5B-AWQ ___, 7B-AWQ ___. ARC % for the same ___ / ___ / ___. With 100 questions, how big must a gap be before you believe it's real?
+
+*Your answers (Dec 8, by voice):*
+1. Weights ≈ **5.2 GiB**. You worked through it with Claude: first you used the KV formula by mistake, then the whole 7.6 B instead of the 6.53 B Linear part. The linear layers become int4 ✅; the embedding stays 16-bit ✅; you weren't sure about `lm_head` (it stays 16-bit too).
+2. 56 KB per token ✅. KV left = 6.8 − 5.2 − 1.6 ≈ **0**. One 4,096-token request needs **~0.21 GiB**. **It won't start.**
+3. ≈ **15,000 tokens**, `max_running` ≈ **48**.
+4. Floor ≈ **27 ms**. TPOT will be **above** the floor: the step reads the whole embedding table, and kernel launches add time.
+5. (With Claude's arithmetic.) Your 48 slots. Guess TPOT at 64 users ≈ 2.7 × the 1-user time, the same ratio as the 1.5B-AWQ on Day 14 (6.8 → 18.1 ms): ≈ 73 ms. Service = 256 × 73 ms ≈ 18.7 s. Throughput = 48 ÷ 18.7 = 2.6 req/s, cycle = 64 ÷ 2.6 = 24.9 s, so **wait ≈ 6.2 s**. Preemptions: no prediction.
+6. Order: **1.5B-bf16 > 7B-AWQ > 1.5B-AWQ**, the same for ARC. No numbers.
+
+### Predictions vs actual
+_Run Dec 8, plugged in._
+
+| # | Predicted | Actual | |
+|---|---|---|---|
+| 1 | 5.2 GiB | **5.29 GiB** | ✅ (with help) |
+| 2 | ~0 GiB left, needs 0.21 GiB → won't start | **didn't start**: vLLM first estimated 0.80 GiB for KV, then after warmup kept its fixed **1 GiB safety margin** free → 0 blocks | ✅ outcome; the real reason is the margin |
+| 3 | 15,000 tokens, 48 running | **14,976 tokens, 46** (14,976 ÷ 320 = 46.8 → round **down**) | ½ |
+| 4 | floor 27 ms, TPOT **above** it | floor 30.0 ms (5.29 GiB, as the script computes it), TPOT **23.1 ms: below** | ❌ see note 2 |
+| 5 | wait ≈ 6.2 s (assisted) | TTFT p50 **3.1 s**; TPOT at 64 users **61.7 ms**; **47.6 running** (more than 46!) and **36 preemptions** | see note 3 |
+| 6 | 1.5B-bf16 > 7B > 1.5B-AWQ | **7B 89% / 89%** ≫ 1.5B-bf16 71% / 74% > 1.5B-AWQ 65% / 71% | ❌ the 7B is far ahead |
+
+**~2 / 6.**
+
+### Results
+| | 1.5B-bf16 | 1.5B-AWQ | **7B-AWQ** |
+|---|---|---|---|
+| Weights | 2.98 GiB | 1.10 GiB | **5.29 GiB** |
+| KV cache | 86,016 tokens | 155,648 | **14,976** (set by hand: 0.8 GiB) |
+| Max running, 320-token requests | 64 | 64 | **46** |
+| TPOT 1 / 16 / 64 users | 16.0 / 18.5 / 22.1 ms | 6.8 / 8.0 / 18.2 | **23.1 / 26.6 / 61.7** |
+| Capacity (64 users) | 10.2 req/s | 10.4 | **2.8** |
+| GSM8K (95% interval) | 71% [62–80] | 65% [56–74] | **89% [83–95]** |
+| ARC | 74% [65–83] | 71% [62–80] | **89% [83–95]** |
+
+Example: Wendi's chickens (answer 20). The 1.5B-AWQ computed 560 ÷ 20 = **28**. The 7B got **20**. Chart: `day15.png`.
+
+### Notes (Claude)
+1. **The 7B doesn't fit with default settings, and not for the reason you'd compute.** The box math says ~0 left. vLLM's own first estimate was 0.80 GiB for KV, enough for 3.6 requests of 4,096 tokens. Then, after warmup and CUDA graph capture, vLLM 0.34's "extensible" KV cache keeps a **fixed 1 GiB of free memory as a safety margin** against memory spikes. That margin was designed for 80 GB GPUs. On this laptop only ~1 GiB was free, so the cache got **0 blocks**. Setting `--kv-cache-memory-bytes` by hand skips the margin. That's safe only because Claude load-tested it (64 users, 3,000-token prompts, no out-of-memory).
+2. **Q4: below the floor, because the embedding table is never read in full.** At each decode step the embedding does a **lookup**: one row (3,584 numbers = 7 KB) per new token, not 0.55 B params. The `lm_head` *is* read in full (it scores all 152,064 words). So the bytes actually read per step are 5.68 − 1.09 = **4.59 GB → floor ≈ 24 ms**, and the measured 23.1 ms sits right on it (this GPU does slightly better than 190 GB/s, as on Day 14). In the 1.5B the two are **one shared matrix**, which gets read anyway as the lm_head, so its floor was right. Kernel launches don't add time here: CUDA graphs are on by default (eager is off).
+3. **Q5: vLLM admits more than "fits", then kicks some out.** `max_running` assumed each request reserves all 320 tokens up front. vLLM doesn't reserve: it admits a request when its **current** blocks fit (a 64-token prompt = 1 block of 64). So **47.6** ran on average, slightly more than 46. As they all grew toward 320 tokens, the KV cache filled up, and vLLM **preempted** the newest requests (**36 times**): it threw away their KV and recomputed them later. That's why measured TTFT (3.1 s) beat the strict queue model (6.2 s), and why TPOT p99 and ITL p99 got bad (wasted recompute work in the steps). The queue math is the right first estimate; the scheduler's optimism changes the details.
+4. **Q6: the 7B is in a different league. Bigger beats higher-precision.** 89% vs 71% on math, 89% vs 74% on science, and the intervals **don't overlap** (83–95 vs 62–80), so the gap is real. A 7B-int4 is far smarter than a 1.5B-bf16. That's the main reason people quantize: to fit a **bigger** model, not to make a small one faster.
+5. **1.5B-bf16 vs 1.5B-AWQ (71 vs 65 on GSM8K) is *not* proven by 100 questions.** The intervals overlap heavily (62–80 vs 56–74). With p ≈ 0.7 and n = 100, each score is ±9 points, so two models need to differ by **~13 points** before 100 questions can tell them apart. To detect a 3-point drop you'd need ~**1,800 questions** per model (n ≈ 2 × 1.96² × p(1 − p) ÷ 0.03²). Comparing the same questions pairwise needs fewer. That's what the "error bars" paper is about.
+6. **The price of the 7B: 3.7× less capacity** (2.8 vs 10.4 req/s), **3.4× slower per token** at 1 user (23 vs 6.8 ms), and only 46 requests fit. TTFT p50 at 16 users is already 627 ms (p99 828), over the 500 ms SLO. On this GPU the 7B is a **few-users, quality-first** model.
+
+### Questions
+1. List every knob that frees GPU memory for the KV cache on a small GPU (at least 5) and what each one costs you.
+2. vLLM keeps a 1 GiB safety margin free, and we overrode it with an explicit KV cache size. What's the risk, and how would you check it's safe before production?
+3. 1.5B-bf16 vs 1.5B-AWQ on GSM8K: is the difference real, judging by the intervals? Roughly how many questions would you need to detect a 3-point drop?
+4. Pick a model for two products, with today's numbers: (a) a customer-support chatbot with 50 concurrent users and a 500 ms TTFT SLO; (b) a math homework helper with 5 users who care about correct answers.
+5. The 7B at 64 users: was it limited by compute, by `max_num_seqs`, or by the KV cache? Which number in the table tells you?
+
+*Your answers (Dec 8, by voice), then fixes by Claude:*
+1. Weight quantization, a shorter context length, a smaller batch size, and eager mode so the CUDA graphs don't take space.
+2. The margin is there so that when a long-context request puts in its KV cache, the weights don't get evicted. Without a margin, keep the batch size and context length limited. The risk: if weights or older KV got evicted, they'd have to be read again.
+3. Not sure, maybe 100–200 questions.
+4. Pick the model with the better evals. (Asked for the table.)
+5. The KV cache: the weights take the GPU memory first, and the KV gets what's left. With 320-token requests only ~46 fit, not 64.
+
+*Fixed:*
+1. **¾.** ✅ int4 weights (frees 1.9 GiB on the 1.5B), ✅ `--max-model-len` (lets vLLM start with less KV; doesn't free memory on its own), ✅ `--enforce-eager` (frees the CUDA graphs, ~0.1–0.4 GiB, costs a few % speed). "Smaller batch" (`--max-num-seqs`) mostly *uses* less KV rather than freeing it, and costs queueing (Day 10). Missing: **`--gpu-memory-utilization` up** (more of the GPU for vLLM; risk: other processes, here Windows holds ~1 GiB), **`--kv-cache-memory-bytes`** (today's fix; it skips the safety margin), **`--max-num-batched-tokens` down** (smaller prefill activations; costs TTFT on long prompts, Day 11), **fp8 KV** (2× the tokens, but broken on this SM86 GPU), **a smaller model**, and **nothing else on the GPU** (a headless server gets the ~1 GiB Windows uses).
+2. **¼.** GPU memory isn't a cache: **nothing gets evicted** and the weights never move. If an allocation doesn't fit, the server **crashes with CUDA out-of-memory**, and every running request fails. The margin is for **temporary** memory that the startup measurement can't see: activations of an unusually large prefill step, kernel scratch space, allocator fragmentation. **How to check:** load-test the **worst case** for a long time (longest prompts, full `max_num_batched_tokens` steps, max concurrency, mixed lengths). Watch the GPU's peak memory and the logs for out-of-memory. Keep the GPU dedicated to vLLM, and alert on restarts. Claude's check today: 64 users plus 8 × 3,000-token prompts, no out-of-memory. That's a smoke test, not proof.
+3. **¼.** The ranges **overlap** (62–80 vs 56–74), so the 6-point gap is **not proven**. With 100 questions each score is ±9 points; two models need ~13 points between them before 100 questions can tell. For a 3-point drop: n ≈ 2 × 1.96² × 0.7 × 0.3 ÷ 0.03² ≈ **1,800 questions** per model. Asking both models the same questions and counting where they disagree needs fewer.
+4. **¼.** "Better evals" is only half: each product has a **latency/capacity requirement** too, and the model must meet it before quality decides.
+   - **(a) Support chatbot, 50 users, TTFT ≤ 500 ms → 1.5B-AWQ.** The 7B is already at 627 ms TTFT with **16** users, and its capacity is 2.8 req/s. 1.5B-AWQ: TTFT ~200 ms at 16 users, capacity 10.4 req/s, TPOT 7–18 ms. Its quality (65–71%) is fine for FAQ-style support, and you'd check with your own support evals.
+   - **(b) Math helper, 5 users, correctness → 7B-AWQ.** 89% vs 65–71% on GSM8K, and the gap is real (ranges don't overlap). 5 users is far below its limits: 23–27 ms per token is ~40 tokens/s per user, faster than anyone reads.
+5. **¾.** ✅ the KV cache. The numbers that prove it: **running 47.6, below `max_num_seqs` 64** (so not the seq limit), **KV usage 100%**, **36 preemptions**, and **23 requests waiting** even though slots were "free". TPOT 61.7 ms shows the steps got slower too (more compute per step), but the cap on how many could run at all was the KV cache.
+
+**~2 / 5.** Q5 and Q1 are solid. The gaps: GPU memory is **allocate-or-crash**, not a cache (Q2), and **error bars** (Q3).
 
 ### What I learned

@@ -11,7 +11,7 @@ Same load generator, same SLO (TTFT ≤ 500 ms, TPOT ≤ 50 ms), same laptop (RT
 |---|---|---|
 | 14 | int4 on Qwen2.5-1.5B: bf16 vs AWQ vs GPTQ. Memory, KV freed, speed at 1/16/64 users, quality, queueing | ✅ |
 | 15 | Qwen2.5-**7B**-AWQ on 8 GB: does it fit, how much KV is left, 7B-int4 vs 1.5B (speed vs quality, scored on GSM8K + ARC) | ✅ |
-| 16 | **SGLang** vs vLLM on Qwen2.5-1.5B: same loadgen workloads (Days 8/11), RadixAttention vs vLLM's prefix caching on multi-turn chat and shared prefixes | |
+| 16 | **SGLang** vs vLLM on Qwen2.5-1.5B: same loadgen workloads (Days 8/11), RadixAttention vs vLLM's prefix caching on multi-turn chat and shared prefixes | ✅ |
 | 17 | Triton: a MiniLM encoder (ONNX), no batching vs dynamic batching, `perf_analyzer` | |
 | 18 | Triton knobs: `max_queue_delay`, preferred batch sizes, instance groups; vs a plain FastAPI server | |
 | 19 | Write-up + Week 3 quiz | |
@@ -239,3 +239,163 @@ Example: Wendi's chickens (answer 20). The 1.5B-AWQ computed 560 ÷ 20 = **28**.
 **~2 / 5.** Q5 and Q1 are solid. The gaps: GPU memory is **allocate-or-crash**, not a cache (Q2), and **error bars** (Q3).
 
 ### What I learned
+
+## Day 16: SGLang vs vLLM (`day16.py`)
+
+vLLM isn't the only open serving engine. **SGLang** (LMSYS, 2024) is the other big one; xAI, LinkedIn, Cursor and many others run it in production. Its headline idea is **RadixAttention**: instead of hashing 64-token blocks like vLLM's prefix cache (Day 11), it keeps every cached prompt in a **radix tree** (a prefix tree), **token by token**. A new request walks down the tree as far as its tokens match and reuses all of that KV. Today asks:
+1. **On plain traffic (nothing to reuse), is one engine just faster?** Same model, same GPU, same KV size, same limits.
+2. **With a shared system prompt,** does caching token-by-token beat 64-token blocks?
+3. **On multi-turn chat,** where every turn resends the whole conversation, how much prefill does the cache save, and what does that do to TTFT?
+4. **Queueing with think time:** real chat users read and type between turns. How many turns per second do 32 of them send?
+
+### Setup (done by Claude)
+- **SGLang 1.0.0** in its own WSL venv `~/sglang-env` (torch 2.14.1, FlashInfer 0.7.4 attention). It was 9 GB of packages: downloaded on Windows and copied in, like vLLM. It also needed `ninja` (it compiles a CUDA graph for prefill at startup). Smoke test Dec 9: "What is 17*3?" → "17*3 = 51"
+- **Same box for both:** SGLang's default (`--mem-fraction-static 0.8`) gave it **96,329** KV tokens but CUDA graphs only for batch 1–8, because the memory was gone. It's now capped at **`--max-total-tokens 86016`**, exactly vLLM's KV at `--gpu-memory-utilization 0.85` (Day 14). That leaves room for decode graphs up to **batch 64** (`--cuda-graph-max-bs-decode 64`). Both: **64** running requests max, **2,048**-token prefill chunks, 4,096 context. Prefix caching **on** in both (vLLM's default since Week 2; SGLang's radix cache default)
+- Prompts are **random token ids** (not "hello hello …") so nothing is reused by accident. Both engines accept token ids on `/v1/completions`
+- Hit rate: vLLM `prefix_cache_hits / prefix_cache_queries`; SGLang `cached_tokens_total / prompt_tokens_total` (both counted in tokens, from `/metrics`)
+- **D's "answers":** a real chat appends the model's actual reply to the history. Here the history gets a random 80-token stand-in, so the next turn can reuse the previous **prompt** but not the reply. Both engines would cache the real reply too; this makes the hit rate a bit lower than a real chat's, but **exactly predictable**
+
+### Tasks
+- [ ] Read (~30 min):
+  - [LMSYS blog: Fast and Expressive LLM Inference with RadixAttention and SGLang](https://lmsys.org/blog/2024-01-17-sglang/) (Jan 2024): the RadixAttention section and its tree figure
+  - [SGLang paper](https://arxiv.org/abs/2312.07104), §3 (RadixAttention): how the tree is matched, inserted into and evicted (LRU), and the cache-aware scheduler
+  - Your own Day 11 notes in `vllm/NOTES.md` (prefix caching): what vLLM hashes, and when it can't reuse
+- [x] Predictions (below), **before** running
+- [x] TODO in `day16.py` (~15 lines total, each has a check): `make_conversation()`, `expected_hit_rate()`, `chat_throughput()`
+- [x] Plugged in, Best performance; `cd quant` → `python day16.py` (~15 min, 3 server starts)
+- [ ] Questions, "What I learned"
+
+### Predictions (before running)
+Setup facts:
+- Qwen2.5-1.5B bf16: weights **2.98 GiB**, memory floor ≈ 16.9 ms per decode step. vLLM, Day 15 (unique 64 → 256): TPOT **16.0** ms at 1 user, **18.5** at 16, **22.1** at 64; **10.2 req/s** at 64 users
+- vLLM caches in **64-token blocks**; SGLang in **1-token** pages. Day 11 (vLLM, 1,536 shared + 64 unique): hit rate ≈ 96%, TTFT dropped a lot
+- Prefill ≈ **0.16 ms per prompt token** on this GPU when it's compute-bound (Day 11: a 2,048-token chunk ≈ 330 ms)
+- **C:** 16 users; prompt = **1,500** shared tokens + 64 unique; 64 out
+- **D:** 32 users × 8 turns; system prompt **500** tokens (the same for every user), each user message **80**, each answer **80**. Turn 1 prompt = 580 tokens, turn 8 = 1,700. Think time 1 s
+
+1. **Plain traffic:** TPOT at 1 user, vLLM vs SGLang: ___ vs ___ ms. At 64 users, which engine gets more req/s, and by roughly how much? (Same weights and the same kernels family; what *could* differ?)
+2. **Shared system prompt (C):** hit rate vLLM ___ %, SGLang ___ % (how many of the 1,500 shared tokens can each reuse?). Which gets the lower TTFT, and is the gap big or small?
+3. **Multi-turn chat (D):** hit rate vLLM ___ %, SGLang ___ % (your `expected_hit_rate` does it; or by hand for turn 8 alone). With the radix cache **off**, how many times more prefill work is that, and roughly what TTFT p50: on ___ ms, off ___ ms?
+4. **Queueing (D):** 32 users, think 1 s. If a turn takes 2 s from send to last token, how many turns per second arrive? (`chat_throughput`.) How many requests are **running on the server** at once, on average? (Little's law on the server alone: running = throughput × time each one spends there.) If turning the cache off made each turn take 3 s instead, what happens to both numbers?
+
+*Your answers (Dec 10):*
+1. 1 user: **the same** for both. 64 users: **SGLang more**, because it gets more cache hits. *(Claude: Part B's prompts are all unique, so neither engine can hit the cache there. The run shows what's left: CPU-side scheduling and kernel differences.)*
+2. vLLM reuses **23 full blocks** (23 × 64 = 1,472 of 1,500) ✅ → hit **94.1%**; SGLang 1,500 → **95.9%** *(percentages: Claude)*. **TTFT lower for SGLang**, because of more cache hits. *(Claude: the gap should be small. SGLang computes 64 tokens per request, vLLM 92: 28 × 0.16 ms ≈ 4.5 ms.)*
+3. Cache off: every turn is computed again → **~8× more prefill work**.
+   *Filled by Claude, at your request (from the formulas; Claude had seen the test run, so these don't count for you):*
+   - Hit rate: vLLM **84.9%** (7,744 / 9,120), SGLang **86.8%** (7,920 / 9,120). Only ~2 points apart: rounding down to 64 loses ≤ 63 tokens per turn, small next to 580–1,700-token prompts
+   - Prefill work off vs on: SGLang 9,120 / 1,200 = **7.6×**, vLLM 9,120 / 1,376 = **6.6×**
+   - TTFT p50: on ≈ **a few hundred ms**: own prefill is small (~150 new tokens ≈ 25 ms), but each turn waits behind other users' prefills and decode steps. Off ≈ **several × higher, 1 s+**: ~1,140 tokens ≈ 180 ms of own prefill, and everyone's prefills are 7.6× bigger, so the queue grows too
+4. *Filled by Claude, at your request:*
+   - (a) 32 ÷ (2 + 1) = **10.7 turns/s**
+   - (b) running = 10.7 × 2 s ≈ **21** on the server (the other ~11 users are thinking)
+   - (c) 3 s turns: 32 ÷ 4 = **8 turns/s** (fewer), running = 8 × 3 = **24** (more). Slower turns mean fewer turns per second but MORE requests piled up on the server, which makes each step slower again
+
+### Predictions vs actual
+_Run Dec 10, plugged in. (First attempt: SGLang "didn't start". It was up in 30 s, but its `/health` generates one token before answering, ~1.0 s every time, and Day 8's `wait_health` gives each try exactly 1 s. Day 16 now has its own `wait_up` with a 10 s timeout.)_
+
+| # | Predicted | Actual | |
+|---|---|---|---|
+| 1 | 1 user: same. 64 users: SGLang more (cache hits) | TPOT 16.0 vs 16.1 ms; 64 users 10.27 vs **10.46** req/s (+1.9%). Hit rate ~0 in both: the prompts are unique | ½: right direction, wrong reason |
+| 2 | vLLM 23 blocks = 1,472 → 94.1%, SGLang 95.9%; SGLang TTFT lower | Hit vLLM **92.6%**, SGLang **91.4%** (lower!). TTFT p50 320 vs **232** ms, but p99 568 vs **1,041** | ¾: blocks ✅, TTFT p50 ✅; missed the cold start |
+| 3 | ~8× more prefill with cache off | 7.6× by construction ✅. Hit rates 84.8% / 86.5% vs expected 84.9% / 86.8% *(Claude's)*. TTFT p50 684 / 644 ms on, **2,951 ms off (4.3–4.6×)**, p99 **9.1 s** | ½ (the rest was Claude's) |
+| 4 | *(Claude)* 2 s turns → 10.7 turns/s, 21 on the server; 3 s → 8 turns/s, 24 | Turns took 2.7–2.8 s → **8.3–8.5 turns/s**, 23 on the server. Cache off: turns took **8.1 s** (not 3) → **3.5 turns/s**, **28** of 32 users on the server | n/a |
+
+**~1¾ / 3** of the ones you answered.
+
+### Results
+**A. Setup:** both engines 86,016 KV tokens, max 64 running, 2,048-token chunks; up in 42 s (vLLM) / 47 s (SGLang).
+
+**B. Plain traffic** (unique 64 → 256)
+
+| users | TPOT vLLM | SGLang | TTFT p50 vLLM | SGLang | req/s vLLM | SGLang |
+|---|---|---|---|---|---|---|
+| 1 | 16.0 | 16.1 | 29 | 30 | 0.24 | 0.24 |
+| 16 | 18.3 | 18.4 | 215 | 214 | 3.28 | 3.25 |
+| 64 | 22.0 | 21.8 | 571 | 532 | 10.27 | 10.46 |
+
+**C. Shared 1,500-token system prompt** (+ 64 unique → 64, 16 users)
+
+| engine | hit rate | expected | TTFT p50 | p99 | req/s | max waiting |
+|---|---|---|---|---|---|---|
+| vLLM | 92.6% | 94.1% | 320 | 568 | 9.22 | 0 |
+| SGLang | 91.4% | 95.9% | 232 | 1,041 | 9.58 | 13 |
+
+**D. Multi-turn chat** (32 users × 8 turns, prompts 580 → 1,700, think 1 s)
+
+| engine | hit rate | expected | TTFT p50 | p99 | TPOT p50 | mean turn s | turns/s | `chat_throughput` | on server (X × R) |
+|---|---|---|---|---|---|---|---|---|---|
+| vLLM | 84.8% | 84.9% | 684 | 1,082 | 27.2 | 2.78 | 8.27 | 8.46 | 23 |
+| SGLang | 86.5% | 86.8% | 644 | 1,147 | 25.2 | 2.67 | 8.54 | 8.71 | 23 |
+| SGLang, no cache | 0% | 0% | 2,951 | 9,138 | 54.3 | 8.12 | 3.47 | 3.51 | 28 |
+
+![day16](day16.png)
+
+### Notes (Claude)
+- **B: with nothing to reuse, the engines are the same machine.** Same weights read from the same memory at the same bandwidth: TPOT 16.0 vs 16.1 ms at 1 user, both right at the ~16.9 ms floor. At 64 users SGLang is 1.9% ahead (21.8 vs 22.0 ms TPOT), which is within run-to-run noise (Day 15's vLLM run gave 10.23, this one 10.27). On a small model on one GPU, the **engine** choice barely matters for plain decode; the **GPU and model** set the speed.
+- **C: SGLang's hit rate came out LOWER than vLLM's, despite token-level caching.** Expected 95.9% assumes the system prompt is always cached. But all 16 users send at t = 0, and nothing is cached yet. vLLM admitted all 16 at once (max waiting 0) and computed the shared part for only ~1 request before the rest hit it: 92.6 / 94.1 ≈ 98% of the expected hits. SGLang held up to **13 in its queue**, then admitted a few at a time; about 3 of the first requests computed the system prompt without the cache (91.4 / 95.9 ≈ 95%). Those queued first requests are the **p99 of 1,041 ms**. After the cold start SGLang was faster: **p50 232 vs 320 ms**, and more req/s (9.58 vs 9.22). The 28 extra cached tokens (4.5 ms) don't explain an 88 ms gap; it's how each schedules prefills. This run can't say exactly which part
+- **D: the cache is the whole story, not the engine.** vLLM and SGLang are within ~5% on everything, and both match `expected_hit_rate` to 0.3 points. **Turning the cache off is what hurts:** 7.6× the prefill tokens → TTFT 4.3× (684 → 2,951 ms), p99 9.1 s, and **TPOT doubles** (27 → 54 ms), because the decode steps now share the GPU with huge prefills. Turns per second fall 2.5× (8.5 → 3.5)
+- **D, block vs token caching:** 84.8% vs 86.5%. That's the 64-token rounding: at most 63 tokens lost per turn, out of 580–1,700. Token-level caching wins big only when shared prefixes are **short or oddly aligned**: many small shared pieces, branching (few-shot examples, tree-of-thought, agents forking the same context). Plain chat is one long growing prefix, which 64-token blocks handle almost as well
+- **D, Little's law with think time works:** `chat_throughput` predicted 8.46 / 8.71 / 3.51 vs measured 8.27 / 8.54 / 3.47 (within 2.5%; the gap is the ramp-up and the staggered starts). And users on the server = X × R: **23 of 32** with the cache, **28 of 32** without. Slower turns ⇒ fewer turns per second, but MORE requests stuck on the server, which makes each step slower again. The no-cache server is close to saturation: most users are waiting, not thinking
+- **Metrics caveat:** SGLang's "running" averaged 19 with no cache, not 28. Little's law counts everyone on the server: running + **queued** (up to 29 waiting). The sampler also averages only busy moments, so its "running" reads a little high for vLLM (27 vs 23)
+
+### Questions
+1. Part B: same weights, same KV, and the two engines are within 2%. Why can't a different engine make 1-user decode much faster here? What *would* make it faster?
+2. Part C: SGLang caches token by token, yet its hit rate (91.4%) was **lower** than vLLM's (92.6%), and its p99 TTFT was almost 2× vLLM's. All 16 users send at t = 0. Explain both.
+3. Part D: with the cache off, TTFT rose 4.3× and **TPOT doubled**, even though the cache only skips prefill. Why does decode get slower?
+4. Little's law: no cache, 3.47 turns/s × 8.12 s = **28** users on the server, but SGLang's `running` metric averaged **19**. Where are the other 9? Which metric would you alert on?
+5. You're shipping a chatbot on one 8 GB GPU with this model. vLLM or SGLang? Which **setting** matters far more than the engine choice, and what workload would make you pick SGLang?
+
+*Your answers (Dec 10, by voice):*
+1. The engine can't help: 1-user decode is the floor cost of reading the weights. A better GPU, with more bandwidth, would make it faster.
+2. SGLang queues and lets only a few in at a time, so its hit rate is lower than vLLM's.
+3. Chunked prefill: while a prefill is happening, decode is paused, so TPOT goes up.
+4. The other 9 are in SGLang's queue: the **waiting** number shows it. Alert on both waiting and running.
+5. SGLang if many users send similar questions/prompts (more cache hits). Otherwise **vLLM**: it has PagedAttention, the KV cache, chunked prefill and a lot of internals.
+
+*Fixed:*
+1. **¾.** ✅ the weight-reading floor (2.98 GiB ÷ ~190 GB/s ≈ 16 ms) and ✅ a higher-bandwidth GPU. Two more you've already seen: **read fewer bytes**, int4 (Day 14: 16.0 → 6.8 ms on this GPU), and **get more tokens per read**, speculative decoding (a small draft model guesses several tokens, the big model checks them all in one step).
+2. **½.** ✅ the queuing. The mechanism: a request only hits the cache if an earlier request has **finished computing** the system prompt. SGLang's first prefill batches took several requests **together**, before any had stored the prompt, so ~3 computed it from scratch. vLLM computed it once and everyone after hit. **p99:** the requests SGLang held in its queue (up to 13) waited there; that wait is the 1,041 ms TTFT.
+3. **¾.** ✅ chunked prefill. But decode isn't **paused**: it rides in the **same step**, and the step got bigger. Cache on: ~150 new prompt tokens per turn. Cache off: ~1,140, so steps carry big prefill chunks (up to ~330 ms for 2,048 tokens, Day 11) instead of ~20 ms. One token per request per step ⇒ slower steps = higher TPOT (27 → 54 ms).
+4. **¾.** ✅ waiting (SGLang showed up to 29). Little's law counts **everyone on the server = running + waiting**. **Alert on waiting** (and TTFT): a queue that keeps growing means arrivals > capacity. `running` stuck at its max only says "busy", and a busy server can be healthy. Day 12's alerts used the same rule.
+5. **½.** vLLM is a fine pick, but not for those reasons: **SGLang has all of them too** (paged KV, prefix cache, chunked prefill). Today they were within ~5% everywhere. **The setting that matters far more than the engine: prefix caching ON.** Off cost 2.5× the throughput and 4.3× the TTFT. And "similar prompts" isn't a reason for SGLang either: vLLM caches shared prefixes almost as well (84.8% vs 86.5%). **Pick SGLang** for **branching** reuse: many short shared pieces, few-shot templates, agents that fork the same context, tree search, and fast **constrained (JSON) decoding**. Also pick it where it's simply faster on *your* benchmark, or for features vLLM lacks. Decide by load-testing your own traffic, not by feature lists.
+
+**3¼ / 5.** Q1, Q3 and Q4 solid. The gaps: *why* queuing loses hits (Q2), and "both engines have the same core features, so the config matters more than the choice" (Q5).
+
+### What I learned
+
+## Day 17: NVIDIA Triton, dynamic batching for an embedding model (`../triton/day17.py`)
+
+Everything so far was an LLM: one request = hundreds of decode steps. Most production ML serving is different: **embedding, reranking and classification models**. One request = **one forward pass**, one answer. Search, RAG and recommendation systems call an embedding model for every query and every document. **NVIDIA Triton Inference Server** is the standard server for these: it serves ONNX / TensorRT / PyTorch models, and its main trick is **dynamic batching**: requests that arrive close together are merged into one GPU batch on the server, without the clients doing anything. Today asks:
+1. **What does a batch cost?** Is 64 sentences 64× the cost of one? (For LLM decode it was ~1×: Week 2.)
+2. **One request at a time vs dynamic batching:** throughput and latency at 1 → 64 concurrent clients.
+3. **Queueing:** where does a request's time go (waiting vs computing), and can you predict it from the cost of a batch?
+
+### Setup (done by Claude)
+- **Triton 26.11** (`nvcr.io/nvidia/tritonserver:26.11-py3`, 9.8 GB) runs in Docker Desktop with `--gpus all`. **`perf_analyzer`** comes from the SDK image (`…-py3-sdk`, 5 GB); the `perf-analyzer` package on PyPI is an empty placeholder. Both pulled Dec 10
+- **Model: `sentence-transformers/all-MiniLM-L6-v2`** (Apache-2.0): 6 layers, hidden 384, 12 heads, **22.7 M params** (11.7 M of them the 30,522 × 384 token table), **fp32**. The Hub's ONNX returns one 384-vector **per token** (128 × 384 × 4 B = 196 KB per sentence). `triton/export_minilm.py` re-exports it with **mean pooling + L2 normalization inside**, so a request returns one 384-vector (1.5 KB), like a real embedding API. Triton's output matches PyTorch to 1e-4
+- `triton/model_repository/`: **`minilm`** (no `dynamic_batching` block: each request runs on its own, in order) and **`minilm_batched`** (`dynamic_batching { }`, `max_queue_delay` 0: never waits on purpose). Same ONNX, one GPU instance each, `max_batch_size: 64`. ONNX Runtime with the CUDA execution provider
+- Inputs: 512 real sentences (this repo's own notes), tokenized and **padded to 128 tokens** (fixed shape, so any requests can be batched)
+- Part A uses Triton's own statistics (`/v2/models/<m>/stats`: GPU time per batch size), so HTTP time doesn't count. Part B: `perf_analyzer` over gRPC, closed loop, **one sentence per request**; it splits latency into **server queue**, **server compute** and everything else (network, client)
+
+### Tasks
+- [ ] Read (~30 min):
+  - [Triton Conceptual Guide, Part 2: Improving resource utilization](https://github.com/triton-inference-server/tutorials/tree/main/Conceptual_Guide/Part_2-improving_resource_utilization): dynamic batching and concurrent model execution, with a `perf_analyzer` walkthrough
+  - [perf_analyzer README](https://github.com/triton-inference-server/perf_analyzer/blob/main/README.md): what "concurrency" means, and the latency breakdown it prints
+  - `triton/model_repository/minilm_batched/config.pbtxt`: the whole difference between the two models is one line
+- [ ] Predictions (below), **before** running
+- [ ] TODO in `triton/day17.py` (~10 lines total, each has a check): `avg_batch_size()`, `predict_nobatch()`, `predict_batched()`
+- [ ] Docker Desktop running, plugged in; `cd triton` → `python day17.py` (~10 min)
+- [ ] Questions, "What I learned"
+
+### Predictions (before running)
+Setup facts:
+- Work per sentence: the token table is a lookup, not a matmul, so ~11 M params do math: 2 × 11 M × 128 tokens ≈ **2.8 GFLOP**, + attention ≈ **3 GFLOP per sentence**
+- RTX 3050 laptop, fp32: ~2,048 CUDA cores × ~1.5 GHz × 2 ≈ **6 TFLOPS** peak. Reading the 90 MB of weights at 190 GB/s ≈ **0.5 ms**
+- Every GPU call also has fixed costs: launching ~100 small kernels, ONNX Runtime and Triton bookkeeping (Week 1: kernel launches added ms to small steps)
+- Week 2 contrast: Qwen decode at batch 64 cost ~1.4× batch 1 (memory-bound: the weights are read once per step, whatever the batch)
+
+1. **Cost of a batch (A):** one sentence ≈ ___ ms; 64 sentences ≈ ___ ms. Is this model compute-bound or memory-bound at batch 64? Will 64 sentences cost closer to 1× or 64× one sentence?
+2. **No batching, 16 clients (B, `minilm`):** throughput ≈ ___ req/s, latency ≈ ___ ms (your `predict_nobatch` with your #1). How much of that latency is **queue** and how much **compute**?
+3. **Dynamic batching, 16 clients (`minilm_batched`):** average batch Triton forms ≈ ___; throughput ≈ ___ req/s; latency ≈ ___ ms. How many times better than #2, and what limits the gain?
+4. **Queueing, 1 client:** which model is faster with **one** client, and by how much? Then at **64 clients without batching**: what's p50 latency, and is most of it queue or compute? (Little's law: 64 requests in the system, served one at a time.)

@@ -1,0 +1,18 @@
+# all-MiniLM-L6-v2, same ONNX as minilm (Day 18).
+# Waits up to 2 ms, BUT runs at once when the queue reaches a preferred size (4, 8, 16, 32 or 64).
+name: "minilm_delay_pref"
+backend: "onnxruntime"
+max_batch_size: 64
+input [
+  { name: "input_ids"      data_type: TYPE_INT64  dims: [ -1 ] },
+  { name: "attention_mask" data_type: TYPE_INT64  dims: [ -1 ] },
+  { name: "token_type_ids" data_type: TYPE_INT64  dims: [ -1 ] }
+]
+output [
+  { name: "embedding" data_type: TYPE_FP32 dims: [ 384 ] }
+]
+instance_group [ { count: 1, kind: KIND_GPU } ]
+dynamic_batching {
+  max_queue_delay_microseconds: 2000
+  preferred_batch_size: [ 4, 8, 16, 32, 64 ]
+}

@@ -1,0 +1,16 @@
+# all-MiniLM-L6-v2 (22.7 M params), ONNX with mean pooling built in (export_minilm.py).
+# WITH dynamic batching: requests that are waiting when the GPU frees up are merged into one batch (up to
+# max_batch_size). max_queue_delay 0 = never wait on purpose for more (Day 18 tunes this).
+name: "minilm_batched"
+backend: "onnxruntime"
+max_batch_size: 64
+input [
+  { name: "input_ids"      data_type: TYPE_INT64  dims: [ -1 ] },
+  { name: "attention_mask" data_type: TYPE_INT64  dims: [ -1 ] },
+  { name: "token_type_ids" data_type: TYPE_INT64  dims: [ -1 ] }
+]
+output [
+  { name: "embedding" data_type: TYPE_FP32 dims: [ 384 ] }
+]
+instance_group [ { count: 1, kind: KIND_GPU } ]
+dynamic_batching { }

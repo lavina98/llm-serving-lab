@@ -12,8 +12,8 @@ Same load generator, same SLO (TTFT ≤ 500 ms, TPOT ≤ 50 ms), same laptop (RT
 | 14 | int4 on Qwen2.5-1.5B: bf16 vs AWQ vs GPTQ. Memory, KV freed, speed at 1/16/64 users, quality, queueing | ✅ |
 | 15 | Qwen2.5-**7B**-AWQ on 8 GB: does it fit, how much KV is left, 7B-int4 vs 1.5B (speed vs quality, scored on GSM8K + ARC) | ✅ |
 | 16 | **SGLang** vs vLLM on Qwen2.5-1.5B: same loadgen workloads (Days 8/11), RadixAttention vs vLLM's prefix caching on multi-turn chat and shared prefixes | ✅ |
-| 17 | Triton: a MiniLM encoder (ONNX), no batching vs dynamic batching, `perf_analyzer` | |
-| 18 | Triton knobs: `max_queue_delay`, preferred batch sizes, instance groups; vs a plain FastAPI server | |
+| 17 | Triton: a MiniLM encoder (ONNX), no batching vs dynamic batching, `perf_analyzer` | ✅ |
+| 18 | Triton knobs: `max_queue_delay`, preferred batch sizes, 2 instances; which config meets an SLO (plain FastAPI comparison cut: Week 1 covered it) | ✅ |
 | 19 | Write-up + Week 3 quiz | |
 
 ---
@@ -383,19 +383,172 @@ Everything so far was an LLM: one request = hundreds of decode steps. Most produ
   - [Triton Conceptual Guide, Part 2: Improving resource utilization](https://github.com/triton-inference-server/tutorials/tree/main/Conceptual_Guide/Part_2-improving_resource_utilization): dynamic batching and concurrent model execution, with a `perf_analyzer` walkthrough
   - [perf_analyzer README](https://github.com/triton-inference-server/perf_analyzer/blob/main/README.md): what "concurrency" means, and the latency breakdown it prints
   - `triton/model_repository/minilm_batched/config.pbtxt`: the whole difference between the two models is one line
-- [ ] Predictions (below), **before** running
-- [ ] TODO in `triton/day17.py` (~10 lines total, each has a check): `avg_batch_size()`, `predict_nobatch()`, `predict_batched()`
-- [ ] Docker Desktop running, plugged in; `cd triton` → `python day17.py` (~10 min)
+- [x] Predictions (below), **before** running
+- [x] TODO in `triton/day17.py` (~10 lines total, each has a check): `avg_batch_size()`, `predict_nobatch()`, `predict_batched()`
+- [x] Docker Desktop running, plugged in; `cd triton` → `python day17.py` (~10 min)
 - [ ] Questions, "What I learned"
 
 ### Predictions (before running)
 Setup facts:
-- Work per sentence: the token table is a lookup, not a matmul, so ~11 M params do math: 2 × 11 M × 128 tokens ≈ **2.8 GFLOP**, + attention ≈ **3 GFLOP per sentence**
+- Work per sentence: the token table is a lookup, not a matmul, so ~11 M params do math: 2 × 11 M × 128 tokens ≈ **2.8 GFLOP**, + attention ≈ **3 GFLOP per sentence** 
 - RTX 3050 laptop, fp32: ~2,048 CUDA cores × ~1.5 GHz × 2 ≈ **6 TFLOPS** peak. Reading the 90 MB of weights at 190 GB/s ≈ **0.5 ms**
 - Every GPU call also has fixed costs: launching ~100 small kernels, ONNX Runtime and Triton bookkeeping (Week 1: kernel launches added ms to small steps)
 - Week 2 contrast: Qwen decode at batch 64 cost ~1.4× batch 1 (memory-bound: the weights are read once per step, whatever the batch)
 
-1. **Cost of a batch (A):** one sentence ≈ ___ ms; 64 sentences ≈ ___ ms. Is this model compute-bound or memory-bound at batch 64? Will 64 sentences cost closer to 1× or 64× one sentence?
-2. **No batching, 16 clients (B, `minilm`):** throughput ≈ ___ req/s, latency ≈ ___ ms (your `predict_nobatch` with your #1). How much of that latency is **queue** and how much **compute**?
-3. **Dynamic batching, 16 clients (`minilm_batched`):** average batch Triton forms ≈ ___; throughput ≈ ___ req/s; latency ≈ ___ ms. How many times better than #2, and what limits the gain?
+1. **Cost of a batch (A):** one sentence ≈ _1.5__ ms; 64 sentences ≈ _33__ ms. Is this model compute-bound or memory-bound at batch 64? Will 64 sentences cost closer to 1× or 64× one sentence? 64x one sentence
+2. **No batching, 16 clients (B, `minilm`):** throughput ≈ _666__ req/s, latency ≈ _11__ ms (your `predict_nobatch` with your #1). How much of that latency is **queue** and how much **compute**?max will be queue time. compuet only 1.5ms
+3. **Dynamic batching, 16 clients (`minilm_batched`):** average batch Triton forms ≈ 1034 ___; throughput ≈ _1034__ req/s; latency ≈ 1.5___ ms. How many times better than #2, and what limits the gain?
 4. **Queueing, 1 client:** which model is faster with **one** client, and by how much? Then at **64 clients without batching**: what's p50 latency, and is most of it queue or compute? (Little's law: 64 requests in the system, served one at a time.)
+64 clients without batching has max time spent in queing 
+
+
+  
+ 
+_TODOs: `avg_batch_size` and `predict_nobatch` yours (Claude fixed: 0 executions → 0.0 instead of a crash; latency `users / throughput` is in seconds → ×1000 for ms). `predict_batched` written by Claude from your logic (biggest batch ≤ users; throughput = b / batch_ms, not time / users)._
+
+### Predictions vs actual
+_Run Dec 12, plugged in. Score ~2/4._
+
+| # | You | Actual | |
+|---|---|---|---|
+| 1 | 1 sentence 1.5 ms, 64 → 33 ms, "64×" | **2.68 ms** (A; Triton's compute in B: 1.74) and **47.2 ms**: **17.6×**, not 64×. Per sentence 2.68 → 0.74 ms, then flat from batch 32: compute-bound (0.74 ms vs ~0.5 ms of pure math) | ½: numbers in range, but your 33 ms itself says ~22×, not 64× |
+| 2 | 666 req/s, 11 ms, mostly queue | **500 req/s**, p50 **28.5 ms**: queue **28.2**, compute 1.8 | ½: queue ✅; latency should be 16 / 666 = 24 ms by your own numbers |
+| 3 | batch 1,034, 1,034 req/s, 1.5 ms | batch **8.4** (not 16!), **1,036 req/s**, p50 **15.7 ms** (queue 6.5, compute 8.3). **2.1×** #2 | ½: req/s spot on; a batch can't exceed the 16 clients, and 16 clients / 1,036 req/s = 15.4 ms |
+| 4 | 64 no batching: mostly queue | 1 client: **same** (443 vs 446 req/s, 1.9 ms: nothing to batch). 64 no batching: p50 **118 ms**, queue **117.4** of it (64 × 1.8 ms) | ½: queue ✅, no number, 1-client half missing |
+
+### Results
+**A. Cost of a batch** (Triton's GPU time per batch, 128 tokens per sentence)
+
+| batch | 1 | 2 | 4 | 8 | 16 | 32 | 64 |
+|---|---|---|---|---|---|---|---|
+| ms | 2.68 | 2.49 | 4.29 | 8.91 | 16.36 | 25.33 | 47.20 |
+| ms per sentence | 2.68 | 1.25 | 1.07 | 1.11 | 1.02 | 0.79 | 0.74 |
+
+**B. perf_analyzer, closed loop, 1 sentence per request**
+
+| clients | `minilm` req/s | p50 / p99 ms | `minilm_batched` req/s | p50 / p99 ms | avg batch | queue / compute ms (batched) |
+|---|---|---|---|---|---|---|
+| 1 | 443 | 1.9 / 4.2 | 446 | 1.9 / 3.8 | 1.0 | 0.0 / 1.9 |
+| 4 | 500 | 7.1 / 12.1 | 788 | 4.8 / 7.4 | 2.0 | 2.2 / 2.4 |
+| 16 | 500 | 28.5 / 52.9 | 1,036 | 15.7 / 20.7 | 8.4 | 6.5 / 8.3 |
+| 64 | 508 | 118 / **366** | 1,195 | 47.8 / 97.2 | 54.5 | 6.6 / 42.7 |
+
+![day17](../triton/day17.png)
+
+### Notes (Claude)
+- **Batching is worth 2.4× here, not 45×.** No batching tops out at ~500 req/s, dynamic batching at ~1,200. The ceiling is the per-sentence cost: 1.8 ms alone vs 0.74 ms in a batch of 64. MiniLM at 128 tokens is **compute-bound**: 64 sentences are 64× the math, so batching only removes the fixed overhead. Qwen decode (Week 2) was memory-bound: batch 64 cost 1.4× batch 1, so batching was nearly free.
+- **16 clients made batches of ~8, not 16.** Triton starts a batch the moment the GPU is free, with whatever is waiting. The clients split into **two groups that take turns**: group A's 8 run while group B's 8 come back and queue; then B runs while A comes back. Week 1's static server did the same (C=8 → batches of 4.6). A queue delay could merge them (Day 18).
+- **Predictions from part A were off at 1 client** (374 predicted vs 443–500 measured): part A's batch-1 cost (2.68 ms, sent over JSON HTTP) is noisier and higher than Triton's compute under perf_analyzer (1.74 ms). Batch 2 even cost less than batch 1. At 64 batched the prediction was close: 47.2 ms vs 47.8 measured p50.
+- **No batching at 64 clients: p99 366 ms, 3× the p50.** A request's wait is 63 others × 1.8 ms ≈ 115 ms on average, but gRPC/Triton don't serve strictly in arrival order, so some requests are passed over more than once.
+- **Batched p99 ≈ 2× p50 at 64 clients** (97 vs 48 ms): a request that just misses a batch waits for that whole batch (~43 ms), then runs in the next one.
+- With dynamic batching the **queue time stays ~6.5 ms from 16 to 64 clients**, while compute grows: the wait is now "the batch ahead of you", not "everyone ahead of you".
+
+### Questions
+1. Dynamic batching gave Qwen decode ~45× at batch 64 (Week 2) but MiniLM only ~2.4×. Why? Which number in part A tells you?
+   - **You (voice):** MiniLM is small, so its compute time was small; Qwen is bigger. **Fix (¼):** it's the opposite of "small compute". What matters is whether the batch adds *work* the GPU has to do. Qwen decode makes **1 token** per request per step but must read all **3 GB** of weights each step: the GPU is waiting on memory, so 63 more requests ride along almost free (batch 64 = 1.4× batch 1 → ~45×). MiniLM runs **128 tokens** per sentence: each sentence is real math (~3 GFLOP), so 64 sentences ≈ 64× the math. Batching only removes the fixed per-call overhead. The row that shows it: **ms per sentence** drops 2.7 → 0.74 and then goes flat: that floor is the compute cost, and 2.7 / 0.74 ≈ the max gain.
+2. With 16 clients, Triton ran batches of ~8, not 16. Draw the timeline for 16 clients (two groups). Would 32 clients make batches of 32?
+   - **You:** the next group hadn't arrived, so it went ahead with the 8 it had; they run after this batch. 32 clients may not give 32 because the delay passes. **Fix (½):** the "next group hadn't arrived" part is right, but Day 17 has **no delay** (0): Triton starts the moment the GPU is free, with whatever is queued. Timeline: A1–A8 run (8.9 ms). B1–B8 come back during that batch and queue. A finishes → B starts *immediately* with 8; A1–A8 come back during B's batch. The groups never line up. 32 clients → average **21**, not 32: same leapfrogging, with uneven groups.
+3. Batched, 64 clients: p50 48 ms, p99 97 ms. Why is p99 about 2× p50? What is the worst-case wait for a request?
+   - **You:** worst case is arriving just after a batch started ✅; p99 higher because it waits for all 64. **Fix (½):** nothing waits for 64 to fill (no delay). A request that just misses a batch waits for **that whole batch** (~43 ms), then runs in the next one (~43 ms) → ~**90 ms** worst, ≈ p99 97. A typical request waits half a batch or less → p50 ≈ one batch, 48 ms. So p99 ≈ 2× p50.
+4. Embedding SLO: p99 ≤ 50 ms. Roughly how many concurrent clients can `minilm` serve without batching, and how many with? (Use the table.)
+   - **You:** batched **32** clients (p99 46.8) ✅; without batching **4**. **Fix (½):** without batching 8 clients still meet it (p99 22 ms) and 16 just miss (52.9) → **~15 clients**. Rule: no batching, p99 ≈ 2 × clients × 1.8 ms.
+5. A RAG service embeds one query per request. At 300 req/s, do you need dynamic batching? At 900 req/s? Use the capacities above and what you know about queueing near 100% utilization.
+   - **You:** 300 req/s is fine without batching (ceiling 500); 900 needs batching ✅. **Added (¾):** 300 is **60% busy**, and real traffic is bursty (open loop): average wait ≈ ρ / (1 − ρ) × service = 1.5 × 2 ms ≈ 3 ms, fine. 900 is **above** the 500 no-batching ceiling, so the queue grows without limit; with batching it's 900 / 1,200 = **75% busy**: OK but watch p99. Score: **2.5/5**.
+
+## Day 18: Triton knobs (`../triton/day18.py`)
+
+Day 17 had one knob: dynamic batching on or off. Real Triton configs have three more, and today measures each one on the same MiniLM model, same `perf_analyzer` load (1 / 4 / 16 / 64 clients, one sentence per request):
+- **`max_queue_delay_microseconds`**: how long Triton may **hold** a request, hoping more arrive so the batch is bigger. Trades latency for batch size.
+- **`preferred_batch_size`**: "don't wait the full delay if the queue already has 4 / 8 / 16 … requests: run now."
+- **`instance_group { count: 2 }`**: two copies of the model on the same GPU, so two batches (or two single requests) can run at the same time.
+
+Then the question a platform team actually answers: **given a latency SLO and a load, which config do you deploy?**
+
+### Setup (done by Claude)
+- 4 new configs in `triton/model_repository/` (same ONNX as Day 17; each `config.pbtxt` says in one comment what it changes):
+
+  | config | dynamic batching | queue delay | preferred sizes | copies |
+  |---|---|---|---|---|
+  | `minilm` (Day 17) | no | – | – | 1 |
+  | `minilm_x2` | no | – | – | **2** |
+  | `minilm_batched` (Day 17) | yes | 0 | – | 1 |
+  | `minilm_batched_x2` | yes | 0 | – | **2** |
+  | `minilm_delay` | yes | **2 ms** | – | 1 |
+  | `minilm_delay_pref` | yes | **2 ms** | **4, 8, 16, 32, 64** | 1 |
+- Triton now starts in `--model-control-mode=explicit` and loads only the day's models (Day 17 loads its 2, Day 18 its 6)
+- Plain FastAPI comparison **cut**: Week 1's naive server already showed one-at-a-time vs batching
+
+### Tasks
+- [ ] Read (~15 min): [Triton model configuration: dynamic batcher](https://github.com/triton-inference-server/server/blob/main/docs/user_guide/model_configuration.md#dynamic-batcher) (delayed batching, preferred batch sizes) and [instance groups](https://github.com/triton-inference-server/server/blob/main/docs/user_guide/model_configuration.md#instance-groups)
+- [x] Predictions (below), **before** running
+- [x] TODO in `triton/day18.py` (~10 lines, each has a check): `predict_delay()`, `pick_config()`
+- [x] Docker Desktop running, plugged in; `cd triton` → `python day18.py` (~12 min)
+- [ ] Questions, "What I learned"
+
+### Predictions (before running)
+Setup facts:
+- Use **your Day 17 results**: the cost of a batch (part A), and `minilm` / `minilm_batched` at 1, 16 and 64 clients
+- A closed-loop client sends its next request only after the previous answer comes back. With **one** client the queue is never more than 1
+- At batch 1 the GPU is mostly idle: Day 17's setup facts put the math at ~0.5 ms, and the rest is fixed overhead (kernel launches, ONNX Runtime, Triton bookkeeping). At batch 64 it's compute-bound
+- Two instances share **one** GPU: they can overlap each other's idle gaps, but they can't add compute the GPU doesn't have
+
+1. **Queueing, 1 client, `minilm_delay`:** latency ≈ ___ ms and throughput ≈ ___ req/s (your `predict_delay`). How much worse than `minilm_batched` at 1 client? Does `minilm_delay_pref` fix it, and why / why not? (What is the queue length when the request arrives?)
+   - **You (voice):** every request waits 2 ms then computes 1.9 ms → **3.9 ms, ~263 req/s**, about half of no delay (~526). Preferred sizes fix it *if 1 is a preferred size*.
+2. **16 clients, `minilm_delay` vs `minilm_batched`:** look at Day 17's **average batch at 16 clients**: was it 16? If not, why not (when does the first returning client's request start a batch?). Does a 2 ms delay make batches bigger, and does throughput go up or down?
+   - **You:** throughput goes **up**; but batches stay at **8**, not 16: a group of 8 only sends its next requests after its batch completes, so the two groups don't merge.
+3. **Two copies, no batching (`minilm_x2`):** at 16 clients, throughput ≈ ___ req/s vs `minilm`'s Day 17 number. ×2, ×1, or in between, and why?
+   - **You:** **×2**, ~1,000 req/s: two copies process twice as many.
+4. **Two copies with batching (`minilm_batched_x2`) at 64 clients:** better than `minilm_batched`? What limits it?
+   - **You:** yes, better: 2 copies + more clients. Limit: needs a sensible timeout, or it waits for all 64 slots to fill.
+5. **Which config do you deploy?** (a) 1 client, p99 ≤ 5 ms; (b) 16 clients, p99 ≤ 20 ms; (c) 64 clients, p99 ≤ 100 ms; (d) 64 clients, p99 ≤ 20 ms. Name a config (or "none") for each.
+   - **You:** (a) `minilm`, (b) `minilm_batched`, (c) `minilm_batched`, (d) `minilm_delay`.
+
+_TODOs: `predict_delay` yours, correct (latency = 1 / throughput: Little's law with one client). `pick_config` written by Claude at your request._
+
+### Predictions vs actual
+_Run Dec 13, plugged in. Score ~1.5/5._
+
+| # | You | Actual | |
+|---|---|---|---|
+| 1 | 2 + 1.9 = 3.9 ms, ~263 req/s, half of no delay; preferred sizes fix it only if 1 is a size | `minilm_delay` **4.4 ms, 220 req/s** (no delay: 1.8 ms, 512): **2.3× worse**, queue exactly **2.08 ms**. `minilm_delay_pref`: **4.6 ms, 199**: not fixed, a queue of 1 never reaches size 4 | ¾: the method and the size-1 reasoning are right |
+| 2 | throughput up; batches stay at 8 | batches **16.0** (was 8.4): the 2 ms wait **merged the two groups**. Throughput **same** (1,039 vs 1,055), p99 **better**: 20.7 → **16.3 ms**, queue 6.3 → 1.9 ms | ✗ |
+| 3 | ×2, ~1,000 req/s | **663** vs 574 at 16 clients: **+15%** | ✗ |
+| 4 | better: 2 copies + more clients; limit: timeout | **1,366 vs 1,348** req/s (+1%), p99 86 → 76 ms. Average batch **23** (vs 54): the two copies split the queue into smaller batches. The limit is the **one GPU's compute** | ¼ |
+| 5 | (a) `minilm` (b) `minilm_batched` (c) `minilm_batched` (d) `minilm_delay` | (a) any no-delay config (p99 2.9–3.1 ms; the delay configs miss at 5.5) ✅ (b) **`minilm_delay`** (p99 16.3); `minilm_batched` misses by a hair (20.7) ✗ (c) all four batching configs meet 100 ms, `batched_x2` highest by 1% ✅ (d) **none**: a batch of 64 alone takes ~40 ms ✗ | ½ |
+
+### Results
+perf_analyzer, closed loop, 1 sentence per request. req/s · p99 ms · average batch
+
+| config | 1 client | 4 | 16 | 64 |
+|---|---|---|---|---|
+| `minilm` | 493 · 3.1 · 1 | 545 · 10.5 · 1 | 574 · 40.5 · 1 | 582 · 134 · 1 |
+| `minilm_x2` | 509 · 3.1 · 1 | 644 · 8.2 · 1 | 663 · 35.8 · 1 | 602 · 115 · 1 |
+| `minilm_batched` | 512 · 2.9 · 1 | 794 · 6.0 · 2 | 1,055 · 20.7 · 8.4 | 1,348 · 86.2 · 54 |
+| `minilm_batched_x2` | 520 · 3.0 · 1 | 897 · 9.7 · 1.5 | 1,129 · 21.3 · 5.0 | 1,366 · 75.9 · 23 |
+| `minilm_delay` (2 ms) | **220 · 5.5** · 1 | 613 · 7.7 · 4 | 1,039 · **16.3 · 16** | 1,365 · 83.6 · 57 |
+| `minilm_delay_pref` | 199 · 5.6 · 1 | 891 · 7.1 · 4 | 1,018 · 16.5 · **8** | 1,302 · **69.8 · 33** |
+
+**Which config to deploy** (`pick_config`): 1 client, p99 ≤ 5 ms → `minilm_batched_x2` (520 req/s, but all no-delay configs are within noise) · 16 clients, ≤ 20 ms → **`minilm_delay`** · 64 clients, ≤ 100 ms → `minilm_batched_x2` (1,366; `delay` 1,365, `batched` 1,348) · 64 clients, ≤ 20 ms → **none**
+
+![day18](../triton/day18.png)
+
+### Notes (Claude)
+- **A queue delay is a 1-client tax.** Every request waits the full 2 ms because nobody else can join: 1.8 → 4.4 ms, 512 → 220 req/s. `predict_delay` said 3.6 ms / 276 req/s; the extra ~0.7 ms is client and network time it ignores.
+- **But at 16 clients the delay fixed Day 17's two groups.** Without a delay, group B starts the instant group A's batch ends, and the groups never merge (batch 8.4). With 2 ms, Triton holds B's first arrivals until A's 8 also return, so every batch is the full 16. Throughput is the same (16 in 12.8 ms ≈ two 8s in 2 × 7.5 ms), but **p99 drops 20.7 → 16.3 ms**: every request now waits exactly one batch, never "the batch ahead plus mine". That's the only config that meets 20 ms at 16 clients.
+- **Preferred sizes undid it.** With 8 in `preferred_batch_size`, Triton fires the moment 8 are queued, so the groups split again (batch 8.0). At 64 clients it fired at 32 (batch 33): the **lowest p99 at 64 (70 ms)**, because smaller batches mean a shorter worst-case wait, at −3% throughput. Preferred sizes should match the load you expect, not "every power of 2".
+- **Two copies on one GPU: +15% without batching, +1% with.** At batch 1 the GPU has idle gaps between kernels (1.6 ms of compute for ~0.5 ms of math) that a second copy fills a little. With batching the GPU is already busy with math, so a second copy just splits the queue (average batch 54 → 23) and the two copies take turns on the same cores. Second instances pay off with **more GPUs**, CPU-heavy backends (Python, tokenization), or models too small to fill the GPU.
+- **No config meets p99 ≤ 20 ms at 64 clients.** Little's law: 64 clients / ~1,350 req/s ≈ 47 ms average. The fix isn't a Triton knob; it's less work per request (next question).
+- The `minilm` p99 at 64 clients was 134 ms today vs 366 on Day 17: no-batching tails are noisy between runs. p50s match within ~10%.
+
+### Questions
+1. At 16 clients, a 2 ms delay made batches exactly 16 and cut p99 from 20.7 to 16.3 ms, with the same throughput. Explain with the two-group timeline. Why didn't p50 change?
+   - **You (voice):** the delay made batches exactly 16; before, Triton started whenever the GPU was free ✅. p50: not sure. **Fix (½):** throughput didn't change, so by **Little's law** the *average* latency can't change either: 16 clients / ~1,040 req/s ≈ 15.4 ms in both. p50 sits near that average. The delay only removed the **spread**: before, a request either caught the next batch of 8 or waited for the other group's batch first; now everyone waits exactly one batch of 16. Same average, narrower spread → lower p99.
+2. `minilm_delay_pref` at 16 clients went back to batches of 8. Why? Which preferred sizes would you set if you expect ~16 concurrent clients?
+   - **You:** the delay passed before 16 arrived; increase the delay. **Fix (0):** the delay never got a chance. **8 is a preferred size**, so the moment 8 requests are queued Triton runs them *without waiting*: group B's 8 fire on their own, and the groups split again. Fix: preferred sizes that match the expected load: **`[16, 32, 64]`** (drop 4 and 8), keeping the 2 ms delay. A longer delay wouldn't help: preferred sizes cut the delay short.
+3. Two copies without batching gave +15%, not 2×. Why? Name one situation where a second instance would help a lot.
+   - **You:** both copies share the same GPU; on a second GPU it would be ~2× ✅. **(1)** Added: the +15% exists at all because one copy at batch 1 leaves gaps (1.6 ms of GPU time for ~0.5 ms of math) that the other copy fills. Second copies also help when the backend is CPU-heavy (Python, tokenizing).
+4. Your embedding service has ~1 client all night and ~64 during the day. Pick one config. What does it cost you at night, and what does it buy during the day?
+   - **You:** night = few requests, one client is fine; day = more requests, so you need this config; the GPU is free for other work at night. **Fix (¼):** the question asks for **one** config, since you can't switch at sunset. Pick **`minilm_batched` (no delay)**: at night it costs **nothing** (1.8 ms, same as no batching), and by day it gives 1,348 req/s, within 1% of the best. `minilm_delay` would make every night request **2.4× slower** (4.4 ms) to buy +1% by day. A delay only pays off when it reliably merges groups (16 clients: p99 20.7 → 16.3).
+5. Nothing met p99 ≤ 20 ms at 64 clients. Give three ways to meet it that aren't Triton knobs, and estimate one with numbers. (Hint: the sentences average **30 real tokens** but are padded to 128.)
+   - **You:** group requests of similar length instead of padding to 128 ✅; fewer clients; a stronger GPU ✅. **Fix (¾):** good answer, missing the estimate. Padding to the **real length** (~30 tokens, so ~32): ~4× less work per sentence → a batch of 64 ≈ 47 / 4 ≈ **12 ms** → ~5,000 req/s → Little's law: 64 / 5,000 ≈ **13 ms**: meets 20 ms. Others: fp16 / TensorRT (~2× on this GPU), a smaller model, more GPUs. "Fewer clients" doesn't fix it: requests that can't get in wait at the gateway instead (that's admission control, Week 4). Score: **2.5/5**.
+

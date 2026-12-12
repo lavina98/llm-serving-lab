@@ -1,0 +1,15 @@
+# all-MiniLM-L6-v2 (22.7 M params), ONNX with mean pooling built in (export_minilm.py).
+# NO dynamic batching: Triton runs each request on its own, in arrival order, one at a time on the one GPU instance.
+# A client may still send its own batch (up to max_batch_size rows in one request).
+name: "minilm"
+backend: "onnxruntime"
+max_batch_size: 64
+input [
+  { name: "input_ids"      data_type: TYPE_INT64  dims: [ -1 ] },
+  { name: "attention_mask" data_type: TYPE_INT64  dims: [ -1 ] },
+  { name: "token_type_ids" data_type: TYPE_INT64  dims: [ -1 ] }
+]
+output [
+  { name: "embedding" data_type: TYPE_FP32 dims: [ 384 ] }
+]
+instance_group [ { count: 1, kind: KIND_GPU } ]

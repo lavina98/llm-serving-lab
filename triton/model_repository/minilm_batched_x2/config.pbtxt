@@ -1,0 +1,15 @@
+# all-MiniLM-L6-v2, same ONNX as minilm (Day 18).
+# Dynamic batching AND two copies: while one copy runs a batch, the other can start the next.
+name: "minilm_batched_x2"
+backend: "onnxruntime"
+max_batch_size: 64
+input [
+  { name: "input_ids"      data_type: TYPE_INT64  dims: [ -1 ] },
+  { name: "attention_mask" data_type: TYPE_INT64  dims: [ -1 ] },
+  { name: "token_type_ids" data_type: TYPE_INT64  dims: [ -1 ] }
+]
+output [
+  { name: "embedding" data_type: TYPE_FP32 dims: [ 384 ] }
+]
+instance_group [ { count: 2, kind: KIND_GPU } ]
+dynamic_batching { }

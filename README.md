@@ -10,17 +10,21 @@ It continues [ml-fundamentals](https://github.com/lavina98/ml-fundamentals), whi
 |---|---|---|
 | 1 | [Build a tiny serving engine](engine/): load generator, naive server → static batching → continuous batching, on GPT-2 ([results](engine/README.md)) | ✅ |
 | 2 | [vLLM](vllm/): vs our engine, KV cache math, CUDA graphs and scheduler knobs, chunked prefill, prefix caching, Prometheus + Grafana alerts, on Qwen2.5-1.5B ([results](vllm/README.md)) | ✅ |
-| 3 | [Quantization](quant/): bf16 vs AWQ/GPTQ int4 on Qwen2.5-1.5B, Qwen2.5-7B-AWQ on 8 GB; SGLang vs vLLM (RadixAttention); NVIDIA Triton (dynamic batching on an encoder) | in progress |
-| 4 | Production-style: gateway with admission control, Docker Compose stack, Helm chart, architecture diagram, final benchmarks | |
+| 3 | [Quantization](quant/): bf16 vs AWQ/GPTQ int4 on Qwen2.5-1.5B, Qwen2.5-7B-AWQ on 8 GB; SGLang vs vLLM (RadixAttention); NVIDIA Triton (dynamic batching on an encoder, [Triton results](triton/README.md)) ([results](quant/README.md)) | ✅ |
+| 4 | [Production-style](gateway/): gateway with admission control, Docker Compose stack, Helm chart, architecture diagram, final benchmarks | in progress |
 
 ## Layout
 
 ```
 engine/      Week 1: my own serving engine (request anatomy, naive / static / continuous batching)
 vllm/        Week 2: vLLM experiments (Days 8-12) + observability/ (Prometheus + Grafana stack)
-quant/       Week 3: int4 quantization (Days 14-15), then sglang/ (Day 16) and triton/ (Days 17-18)
+quant/       Week 3: int4 quantization (Days 14-15), SGLang vs vLLM (Day 16)
+triton/      Week 3: NVIDIA Triton, dynamic batching and its knobs on an embedding model (Days 17-18)
+gateway/     Week 4: LLM gateway with admission control (Day 20), then the Compose stack and Helm chart
 loadgen/     load generator used by every benchmark (closed / open loop, TTFT / TPOT / ITL percentiles, goodput) + mock server
 ```
+
+Revision sheet for Weeks 1-3 (every formula with a measured number): [`REVISION.md`](REVISION.md).
 
 ## Setup
 

@@ -14,7 +14,7 @@ Same load generator, same SLO (TTFT ≤ 500 ms, TPOT ≤ 50 ms), same laptop (RT
 | 16 | **SGLang** vs vLLM on Qwen2.5-1.5B: same loadgen workloads (Days 8/11), RadixAttention vs vLLM's prefix caching on multi-turn chat and shared prefixes | ✅ |
 | 17 | Triton: a MiniLM encoder (ONNX), no batching vs dynamic batching, `perf_analyzer` | ✅ |
 | 18 | Triton knobs: `max_queue_delay`, preferred batch sizes, 2 instances; which config meets an SLO (plain FastAPI comparison cut: Week 1 covered it) | ✅ |
-| 19 | Write-up + Week 3 quiz | |
+| 19 | Write-up + Week 3 quiz | ✅ |
 
 ---
 
@@ -552,3 +552,40 @@ perf_analyzer, closed loop, 1 sentence per request. req/s · p99 ms · average b
 5. Nothing met p99 ≤ 20 ms at 64 clients. Give three ways to meet it that aren't Triton knobs, and estimate one with numbers. (Hint: the sentences average **30 real tokens** but are padded to 128.)
    - **You:** group requests of similar length instead of padding to 128 ✅; fewer clients; a stronger GPU ✅. **Fix (¾):** good answer, missing the estimate. Padding to the **real length** (~30 tokens, so ~32): ~4× less work per sentence → a batch of 64 ≈ 47 / 4 ≈ **12 ms** → ~5,000 req/s → Little's law: 64 / 5,000 ≈ **13 ms**: meets 20 ms. Others: fp16 / TensorRT (~2× on this GPU), a smaller model, more GPUs. "Fewer clients" doesn't fix it: requests that can't get in wait at the gateway instead (that's admission control, Week 4). Score: **2.5/5**.
 
+
+## Day 19: Week 3 write-up, revision of Weeks 1–3, quiz
+
+- [ ] Revise (~45 min): [`../REVISION.md`](../REVISION.md), one page: every formula with a number from your own runs, and your 7 recurring mistakes at the end
+- [ ] "What I learned" for Days 14–18 (~30 min, by voice is fine; Claude tidies them)
+- [ ] Review the write-ups (~30 min): [`README.md`](README.md) (Days 14–16) and [`../triton/README.md`](../triton/README.md) (Days 17–18). Correct anything that doesn't match what you saw. Root README updated
+- [x] Week 3 quiz (~45–60 min, by voice, **no notes**): covers all 3 weeks, 5 of 10 on queueing
+
+### Quiz
+1. **Closed loop with think time.** 40 users, each thinks 4 s between requests, and a response takes 1 s when the server isn't busy. What throughput do you expect? The server can do at most 6 req/s: what actually happens, and what is the response time then?
+2. **Same throughput.** A Triton config change leaves throughput at 1,040 req/s with 16 clients. What is the average latency before and after? The p99 dropped from 21 to 16 ms: how is that possible if the average didn't move?
+3. **Slots.** 64 users, 16 slots, each request takes 2 s once running, no think time. TTFT p50 ≈ ? Then the slots go to 64: what happens to TTFT and to TPOT, and which matters more for the user?
+4. **Open-loop overload.** A closed-loop test says capacity is 10 req/s. Under real (open-loop) traffic, TPOT is 15% higher than in that test. Traffic arrives at 10 req/s for 5 minutes. What's the real capacity, how long is the queue after 5 minutes, and how long does the last request wait?
+5. **Bursts.** Embeddings at 300 req/s on a server that does 500 (no batching, 2 ms each). p50 is 2.5 ms but p99 is 15 ms, and nothing is overloaded. What did the p99 request experience? Roughly what average wait do you expect at 60% busy, and at 90%?
+6. **What fits.** A 7B model: 28 layers, 4 KV heads, head_dim 128, KV in bf16. KV bytes per token? You have 0.8 GiB for KV: how many tokens, and how many 320-token requests run at once? Why might vLLM still run slightly more than that, and what does it cost?
+7. **One principle, two results.** int4 made Qwen-1.5B 2.35× faster per token at 1 user but only 1.22× at 64 users. Dynamic batching gave Qwen decode ~45× but MiniLM only ~2.4×. Explain all four numbers with one idea.
+8. **Evals.** Model A scores 80% and model B 74% on the same 200 questions. Is A really better? Give each interval. How many questions per model would you need to trust a 6-point gap?
+9. **Prefix caching.** An agent forks one 1,000-token context into 10 branches, each adding 30 unique tokens. Hit rate with vLLM's 64-token blocks vs SGLang's token-level cache? Separately: on Day 16, turning the cache off doubled **TPOT**, not just TTFT. Why would decode get slower?
+10. **Week 4 preview.** You put a gateway in front of vLLM: capacity 10 req/s, TTFT SLO 3 s. At what queue length should the gateway start rejecting (HTTP 429) new requests, and why is rejecting better than queueing them? Which two alerts page a human?
+
+### Quiz results
+_Dec 14, by voice, no notes: **4.25 / 10** (Week 1: 6.75, Week 2: 4.5). Queueing questions (1–5, 10): 2.75 / 6._
+
+| # | Topic | Score | What was missing |
+|---|---|---|---|
+| 1 | 40 users, think 4 s, server max 6 req/s | ½ | X = 40 / 5 = **8** ✅, queueing ✅. But a **closed loop doesn't pile up forever**: waiting users can't send. It settles at 6 req/s: 6 = 40 / (R + 4) → **R ≈ 2.7 s** |
+| 2 | Same throughput, p99 21 → 16 ms | ¼ | "Same latency" ✅ but used Q1's numbers. **16 / 1,040 = 15.4 ms** both times. Throughput didn't change: the **spread** narrowed (everyone waits exactly one batch) |
+| 3 | 64 users, 16 slots, 2 s each | ½ | Rounds idea ✅, but TTFT excludes your own run and steady state is the same for all: 64 / (16/2) = 8 s − 2 = **6 s** = 2 × (64/16 − 1). 64 slots: TTFT ~0 ✅; TPOT gets **worse** (bigger steps, Week 2: 20 → 42 ms) |
+| 4 | Capacity 10 closed-loop, TPOT +15% open-loop | ½ | 10 / 1.15 = **8.7** ✅. Arithmetic: 1.5 × 60 = 90, not 45. Queue (10 − 8.7) × 300 ≈ **390**, last wait 390 / 8.7 ≈ **45 s** |
+| 5 | Bursts at 60%; wait at 60% vs 90% | ½ | Bursts ✅. Wait ≈ ρ / (1 − ρ) × service: 60% → 1.5 × 2 = **3 ms**; 90% → 9 × 2 = **18 ms**. Waiting **explodes** near 100%, it doesn't creep (said 2 → 3 ms) |
+| 6 | 7B KV math, 0.8 GiB | ¾ | 57,344 B ✅, ~15,000 tokens ✅, 46 ✅. Running more: vLLM admits by **current** blocks, not the full 320 → later **preempts** (recompute). Said PagedAttention saves waste (related, not the reason) |
+| 7 | int4 2.35× vs 1.22×; batching 45× vs 2.4× | ½ | Batching half ✅. One idea: **memory-bound vs compute-bound**. int4 helps when the step waits on reading weights (1 user); at 64 users the step is **compute** (64 rows of matmul + dequant), not prefill |
+| 8 | 80% vs 74% on 200 questions | 0 | Intervals: A 80 ± **5.5** (74.5–85.5), B 74 ± **6.1** (67.9–80.1): **overlap**, not proven. 6-point gap: n ≈ 2 × 1.96² × p(1 − p) / 0.06² ≈ **~375 per model** (a paired test on the same questions needs fewer) |
+| 9 | Fork 10 branches; cache off doubled TPOT | ¼ | Direction ✅, no numbers. Prompt 1,030: SGLang 1,000 / 1,030 = **97%**; vLLM 15 full blocks = 960 / 1,030 = **93%**. TPOT: the KV **within** a request is still cached. Cache off means huge **prefills ride in the same steps** as decodes (chunked prefill), so every step is slower |
+| 10 | Gateway: capacity 10, TTFT SLO 3 s | ½ | Wait = queue / capacity ≤ 3 s → reject above **~30 queued**. Reject ✅ (goodput; also fails fast so the client can retry elsewhere). Page: down + TTFT SLO ✅; queue is a dashboard, not a page |
+
+**Pattern:** formulas are used now (Week 2 they weren't), but: closed vs open loop mixed up (Q1), numbers carried over from the previous question (Q2), the ρ / (1 − ρ) blow-up not felt yet (Q5), and Little's law not reached for when the queue-length answer was one division away (Q10). Week 4's gateway is exactly Q10: it'll be coded.

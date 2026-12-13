@@ -14,3 +14,4 @@ quant/logs/
 # Day 17: exported ONNX models (90 MB each; rebuild with triton/export_minilm.py)
 triton/model_repository/*/1/*.onnx
 triton/logs/
+gateway/logs/

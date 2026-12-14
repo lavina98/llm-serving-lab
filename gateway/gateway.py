@@ -38,7 +38,15 @@ def finish_rate(finish_times: list[float], now: float, window_s: float) -> float
       Check: finishes at [1, 2, 8, 9, 9.5], now 10, window 2 -> inside (8, 10]: 9 and 9.5 -> 2 / 2 = 1.0
              (8 is NOT inside: the window excludes its left edge);  [] -> 0.0
     """
-    raise NotImplementedError("finish_rate")
+    min = now-window_s
+    max = now
+
+    count =0
+    for f in finish_times:
+        if f>min and f<=max:
+            count +=1
+
+    return count/window_s
 
 
 def estimate_wait(queue_len: int, rate: float) -> float:
@@ -49,7 +57,12 @@ def estimate_wait(queue_len: int, rate: float) -> float:
 
       Check: (30, 10.0) -> 3.0;  (0, 10.0) -> 0.0;  (0, 0.0) -> 0.0;  (5, 0.0) -> inf
     """
-    raise NotImplementedError("estimate_wait")
+    if queue_len==0:
+        return 0
+    if rate ==0:
+        return math.inf  # Claude: was bare `inf` (NameError)
+
+    return queue_len/rate
 
 
 def should_admit(policy: str, queue_len: int, rate: float, max_queue: int, wait_budget_s: float) -> bool:
@@ -65,7 +78,20 @@ def should_admit(policy: str, queue_len: int, rate: float, max_queue: int, wait_
              ("little", 15, 10.0, _, 1.5) -> True (1.5 s);  ("little", 16, 10.0, ...) -> False (1.6 s)
              ("little", 50, 0.0, ...) -> True (no evidence yet)
     """
-    raise NotImplementedError("should_admit")
+    if policy == "none":
+        return True
+
+    if policy == "fixed":
+        return queue_len<max_queue
+
+    if policy == "little":
+        if rate ==0:
+            return True
+
+        if estimate_wait(queue_len, rate) <= wait_budget_s:  # Claude: was <, spec says 1.5 s exactly is admitted
+            return True
+
+    return False
 
 
 # ---------------------------------------------------------------- the gateway (boilerplate)

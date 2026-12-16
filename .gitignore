@@ -15,3 +15,5 @@ quant/logs/
 triton/model_repository/*/1/*.onnx
 triton/logs/
 gateway/logs/
+stack/logs/
+stack/prometheus/_check_*.yml

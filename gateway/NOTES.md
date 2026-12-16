@@ -11,7 +11,7 @@ Same laptop (RTX 3050 8 GB), same load generator, Qwen2.5-1.5B-Instruct bf16 on 
 | Day | Topic | Status |
 |---|---|---|
 | 20 | Gateway: 64-slot cap, three admission policies (none / fixed / Little's law) under a traffic spike |✅ |
-| 21 | Docker Compose stack: gateway + vLLM + Prometheus + Grafana, gateway metrics and alerts | |
+| 21 | Docker Compose stack: gateway + vLLM + Prometheus + Grafana, gateway metrics and alerts |✅ |
 | 22 | Helm chart: Deployments, Services, probes, GPU requests, HPA on queue length (lint + template) | |
 | 23 | Final benchmark through the full stack + architecture diagram | |
 | 24 | README, resume bullets, final quiz | |
@@ -122,3 +122,138 @@ _Score: **1.75/5**. Gap again: answers stop at words ("there will be queueing") 
 
 ### What I learned
 _(pending: by voice)_
+
+---
+
+## Day 21: the stack in Docker Compose (`stack/day21.py`, `stack/docker-compose.yml`)
+
+Day 20's gateway ran as a Python process on Windows, vLLM in a WSL venv, Prometheus + Grafana in Docker (Day 12). Four things started by hand, in the right order, with hard-coded addresses. Production is **one declared stack**: each service is an image, they find each other by **name**, each says when it's **healthy**, they start in **dependency order**, a crashed one is **restarted**, and Prometheus watches all of it. Today: build that, check it serves the same numbers, then see how it behaves under a spike and a crash.
+
+```
+client --> gateway :9000 --> vllm :8000 (GPU, weights mounted from WSL)
+               \                 /
+                prometheus :9090 (scrapes both every 1 s, evaluates alerts)  -->  grafana :3000
+```
+
+### Setup (done by Claude)
+- `gateway.py`: new `--host` flag (default 127.0.0.1) and a `gateway_upstream_errors_total` counter (requests that broke between the gateway and vLLM). `gateway/requirements.txt` (fastapi, uvicorn, httpx, pinned), `.dockerignore`
+- `stack/docker-compose.yml`: `vllm` (the official `vllm/vllm-openai:v0.34.0` image, same version as the WSL venv; Day 14 settings; GPU reservation; weights mounted read-only from `${HOME}/models`; a healthcheck on `/health` every 5 s; `restart: unless-stopped`; a volume for the compile cache), `prometheus`, `grafana`. **The `gateway` service is yours**
+- `stack/prometheus/`: scrape config (targets by service name: `vllm:8000`, `gateway:9000`), `alerts.yml` with 3 worked alerts (VLLMDown, GatewayDown, UpstreamErrors) and **2 for you**
+- `stack/grafana/`: a dashboard "LLM stack" (gateway queue / running, admitted vs rejected per second, estimated wait, vLLM running / waiting, TTFT inside vLLM, up/down)
+- `stack/day21.py` (runs compose inside WSL, so `${HOME}` is WSL's):
+  - **check**: builds your Dockerfile and runs `--help`; reads `docker compose config` for your gateway service; `promtool check rules`, then promtool unit tests: each of your alerts must stay **quiet** when healthy (10 req/s, 0 rejected, wait 0.2 s) and **fire** under overload (37% rejected, wait 1.5 s)
+  - **A.** cold start from nothing (`down -v`, then `up`): when each service is running / healthy
+  - **B.** 1 user direct vs via the gateway, and capacity C, vs Day 20
+  - **C.** Day 20's spike (`little`) through the stack, with the alert states every second
+  - **D.** crash drill: 0.5 C for 150 s, vLLM's engine process SIGKILLed at 20 s
+  - The stack **stays up** afterwards for you to look at; `python day21.py --down` stops it
+
+### Tasks
+- [ ] Read (~25 min):
+  - [Compose: control startup order](https://docs.docker.com/compose/how-tos/startup-order/) (`depends_on` + `condition: service_healthy`)
+  - [Compose: GPU support](https://docs.docker.com/compose/how-tos/gpu-support/), and [vLLM: using Docker](https://docs.vllm.ai/en/latest/deployment/docker.html) (why `--ipc=host`)
+  - [Docker build cache](https://docs.docker.com/build/cache/) (why copy `requirements.txt` before the code)
+- [ ] Predictions (below), **before** running
+- [ ] YOUR PART (each checked by `day21.py`):
+  - `gateway/Dockerfile` (~6 lines)
+  - the `gateway` service in `stack/docker-compose.yml` (~12 lines)
+  - `GatewayShedding` and `GatewayWaitHigh` in `stack/prometheus/alerts.yml` (2 PromQL expressions + `for`)
+- [ ] Plugged in, close Chrome; `cd stack` → `python day21.py` (~15 min)
+- [ ] Open Grafana (http://localhost:3000) and Prometheus alerts (http://localhost:9090/alerts): find the spike and the crash on the dashboard (~10 min), then `python day21.py --down`
+- [ ] Questions, "What I learned"
+
+### Predictions (before running)
+Setup facts:
+- vLLM in WSL started in **31–76 s** (76 the first time after a reboot, 31 with warm caches). In the container the compile cache starts **empty** (`down -v` deletes the volume)
+- Day 20, no containers: 1 user TTFT **26 ms direct, 73 ms via the gateway**; TPOT **16.1 ms**; capacity **C = 10.21 req/s**
+- With Docker Desktop, your Windows client reaches `localhost:9000` through Docker's port forwarder into the WSL VM, then the container. Gateway → vLLM is container to container on Docker's own network
+- Prometheus scrapes and evaluates every **1 s**; rates use a **15 s** window; then your `for:` has to pass
+- Docker runs the healthcheck every **5 s**, unhealthy after **3** failures. `restart: unless-stopped` restarts a container whose process **exits**. Docker does **not** restart a container that is merely *unhealthy* (Kubernetes does: Day 22)
+- Crash drill: 0.5 C ≈ **5 req/s**; at half load a request takes ~**5 s** (256 tokens × ~18 ms)
+
+1. **Cold start:** in what order do the 4 services start, and which one waits for which? Time from `docker compose up` until the gateway is healthy ≈ ___ s. Faster or slower than vLLM in WSL, and why?
+   - **You (voice):** vLLM first, then the gateway (it waits for vLLM); Prometheus after vLLM and the gateway (it scrapes them), Grafana after Prometheus (it displays its metrics). Gateway healthy at **~90 s**: slower than WSL, because each service only starts after the one it depends on succeeds.
+2. **Cost of containers:** 1 user TTFT direct ≈ ___ ms, via the gateway ≈ ___ ms; TPOT ≈ ___ ms; capacity C ≈ ___ req/s. Which (if any) changes, and why?
+   - **You:** TTFT direct **~20 ms**, via the gateway **~20 ms** (lower than Day 20's 26 / 73); TPOT the same, **~16 ms**; capacity a little higher, **~15 req/s**, because prefill (TTFT) is faster.
+3. **Queueing, alerts in the spike** (spike from 20 to 60 s): your `GatewayShedding` fires at ≈ ___ s and resolves at ≈ ___ s (count the 15 s rate window and your `for`). An alert "gateway_queue_length > 20 for 10 s": would it fire with the `little` policy? So, once a gateway sheds load, what is the overload signal?
+   - **You:** it fires once requests start being discarded, at **~40–50 s**, depending on the load; resolves after the queued requests are processed, **~70–80 s**. (`queue > 20` and the overload signal: not answered.)
+4. **Queueing, the crash:** how many requests are inside vLLM when its engine is killed (Little's law, 5 req/s × ~5 s)? They fail. vLLM is healthy again after T ≈ ___ s (guess); how many more requests arrive in T, and what happens to them? Which alert fires first, and roughly when?
+   - **You:** **~26** requests inside vLLM. Healthy again after **~1 s**. The queueing alert fires: the queue grows and requests get dropped.
+5. **The gateway during the outage:** every request now fails in ~1 ms, and the gateway counts each failure as a *finished* request. What happens to its finish rate and estimated wait, and so does `little` admit or reject? Is that what you want? What should the gateway do instead (2 ideas)?
+   - **You:** not what we want: a failed request should not count as finished. Counting it raises the finish rate, so the estimated wait is (wrongly) low, so `little` rejects new requests. The gateway should fail those requests without them counting toward the finish rate.
+
+_TODOs (Dockerfile, the `gateway` compose service, `GatewayShedding` / `GatewayWaitHigh`) written by Claude at your request: `GatewayShedding` = 15 s reject ratio > 5% for 10 s, `GatewayWaitHigh` = estimated wait > 1 s for 5 s._
+
+### Predictions vs actual
+_Run Dec 16, plugged in. Score ~2.25/5._
+
+| | Predicted | Actual |
+|---|---|---|
+| **1.** start order | vLLM → gateway → Prometheus → Grafana | **Prometheus and Grafana at 1 s** (nothing to wait for), vLLM at 2 s, gateway at **62 s** (the moment vLLM turned healthy) |
+| time to stack ready | ~90 s, slower than WSL | **67 s** (vLLM healthy at 62 s, empty compile cache); WSL was 31–76 s |
+| **2.** TTFT direct / via gateway | ~20 / ~20 ms | **26 / 27 ms** |
+| TPOT, capacity | ~16 ms ✅, ~15 req/s | **16.0 ms, 10.22 req/s** |
+| **3.** `GatewayShedding` fires / resolves | ~40–50 s / ~70–80 s | **37 s / 74 s** ✅ |
+| **4.** requests inside vLLM at the kill | ~26 ✅ | **21** got an error mid-stream |
+| healthy again after | ~1 s | **49 s** |
+| **5.** finish rate during the outage / what `little` does | up, wait looks low ✅ / rejects | **9.6 req/s** (healthy: 5.1) / **admitted everything: 0 rejected, 257 failed** |
+
+- **Q1 (½)**: ~90 s was close (67), but the order wasn't. `depends_on` is the *only* thing that orders services. Prometheus has none, and it doesn't need its targets to be up to start: it scrapes, records `up = 0`, and keeps trying. Grafana waits only for Prometheus to be *started*.
+- **Q2 (½)**: ✅ the gateway's cost collapsed. ❌ TTFT direct and capacity didn't change: the same GPU runs the same kernels in a container (a container is a process with its own view of files and network, not a VM). Capacity = 64 ÷ time per request, and TPOT didn't move, so C couldn't go to 15.
+- **Q3 (½)**: fire and resolve times ✅. Still unanswered: "queue > 20" would **never** fire, because `little` held it at 18 max. With admission control the queue looks healthy *because* the gateway is rejecting; the overload signal is the **reject rate**.
+- **Q4 (¼)**: 26 ✅ by Little's law. But a killed engine is a full restart (load weights, compile, CUDA graphs), so 49 s, not 1. In those 49 s about 5 × 47 ≈ 235 more requests arrived and **all failed**.
+- **Q5 (½)**: the chain ✅ (failures counted as finishes → finish rate 9.6 → estimated wait ~0). But a low estimated wait makes `little` **admit**, so it said yes to all 257, and every one failed.
+
+### Results
+`day21.png`, `results/day21.json`, `stack/logs/day21_*`.
+
+**A. Cold start** (`down -v`, then `up`): Prometheus and Grafana running at 1 s; vLLM running at 2 s, **healthy at 62 s**; the gateway created at 62 s (`service_healthy`), healthy at 67 s. **Stack ready in 67 s.**
+
+**B. Containers vs Day 20**
+
+| | Day 20 (WSL vLLM + Windows gateway) | Day 21 (all in containers) |
+|---|---|---|
+| TTFT direct, 1 user | 26.0 ms | 26.2 ms |
+| TTFT via gateway, 1 user | **73.1 ms** | **26.7 ms** |
+| TPOT, 1 user | 16.1 ms | 16.0 ms |
+| Capacity C (64 users) | 10.21 req/s | 10.22 req/s |
+
+**C. Day 20 spike through the stack (`little`)**: 1,033 sent, 25% rejected, goodput **6.56 req/s**, 84% of admitted met the SLO, max queue 18 (Day 20: 6.66, 86%, 18).
+
+| Alert (spike = 20–60 s) | Pending | Firing |
+|---|---|---|
+| GatewayShedding (reject ratio > 5% for 10 s) | 27 s | **37 → 74 s** |
+| GatewayWaitHigh (est. wait > 1 s for 5 s) | 26 s | 37 → 50 s, then pending on and off until 62 s |
+
+**D. Crash drill** (5.1 req/s, engine SIGKILLed at 20 s):
+- vLLM healthy again **49 s** after the kill (the compile cache survived in its volume; cold start was 62 s)
+- **257 failed** of 778: 21 in flight got an error chunk mid-stream (`KeyError('choices')`), 235 got "peer closed connection"; failures from requests sent at 15 s to 65 s. **0 rejected.**
+- Gateway finish rate during the outage: up to **9.6 req/s** (healthy 5.1)
+- VLLMDown: pending 23 s, **firing 28 → 66 s**; UpstreamErrors: firing 28 → 80 s
+
+### Notes (Claude)
+- **Day 20's +47 ms was Windows, not the gateway.** The same `gateway.py` in a Linux container adds **0.4 ms** (26.2 → 26.7). On Windows the localhost hop goes through Python's Windows event loop and the Windows TCP stack (the 40 ms delayed-ACK hypothesis fits). Lesson: measure overhead on the platform you deploy to.
+- **Containers cost nothing on the GPU path**: TPOT 16.0 vs 16.1 ms, C 10.22 vs 10.21. It's the same kernels on the same GPU; only the file system and network namespaces differ.
+- **Alerts lag by design.** `GatewayShedding` fired 17 s after the spike began: ~3 s for the queue to reach 15 and rejections to start, ~4 s for the 15 s reject ratio to pass 5%, then 10 s of `for:`. It cleared 14 s after the spike ended: the 15 s window still holds the last rejections. `GatewayWaitHigh` **flapped**: the estimate swings with bursty finishes (Day 20's stripes), and each dip below 1 s resets `for:`. The ratio over 15 s is smooth, so it didn't.
+- **With admission control, the queue looks healthy during an overload.** It never passed 18. Alert on what the gateway *does* about overload (rejecting), not on the queue it's protecting.
+- **The crash fooled the gateway.** Every failure was counted as a finished request, so the finish rate *doubled* while vLLM was dead. `little` concluded the wait was ~0 and admitted all 257 requests into a dead server: an outage turned into 257 slow-ish failures (each held a connection until it broke) instead of 257 instant 503s. Fixes: count only successful finishes; and a **circuit breaker**: after N upstream errors in a row, answer 503 immediately and probe vLLM's `/health` until it's back.
+- **Who noticed first**: `VLLMDown` went pending 3 s after the kill and fired 8 s after (5 s `for:`). Users noticed at once: the 21 in flight broke immediately. Detection always lags the users.
+- The Docker healthcheck only *reports*. Here the vLLM process exited, so `restart: unless-stopped` restarted it. A vLLM that **hangs** (alive, `/health` failing) would stay "unhealthy" forever: Compose doesn't act on health. Kubernetes' liveness probe does (Day 22).
+
+### Questions
+1. The same `gateway.py` added 47 ms on Windows and 0.4 ms in a Linux container. What does that tell you about where the 47 ms came from? If someone shows you a latency benchmark from their laptop, what do you ask first?
+   - **You (voice):** on Windows it's a process; in a container it's an image, and once the image is cached, startup is quick. **Fix (0):** the 47 ms is added to **every request**, not to startup, so image caching can't explain it. Same Python code, different OS underneath: on Windows the localhost hop goes through Windows' TCP stack and Python's Windows event loop (likely the 40 ms delayed-ACK stall); in the Linux container it's 0.4 ms. First question for a laptop benchmark: *is this the OS and network path you deploy on?*
+2. Prometheus and Grafana started at 1 s, a minute before vLLM could answer. Is that a problem? What did Prometheus record meanwhile? Why does the gateway need `condition: service_healthy`, but Prometheus needs no `depends_on` at all?
+   - **You:** Prometheus is a monitoring service: it shows the status of the gateway and of vLLM. **Added (½):** ✅ that's why it must *not* wait: its job includes seeing things that are down. Until vLLM answered it recorded `up{job="vllm"} = 0` every second and kept retrying. The gateway is different: it **forwards traffic**, so starting it before vLLM is ready turns every request into an error. Ordering matters only for services that *use* another one.
+3. **Queueing:** `GatewayShedding` fired 17 s after the spike began and cleared 14 s after it ended. Break each delay into its parts. If you change the window from 15 s to 5 s, what do you gain and what do you lose? Why did `GatewayWaitHigh` flap and `GatewayShedding` didn't?
+   - **You:** didn't understand the question. **Worked (Claude):** fire delay 17 s = **~3 s** (queue fills to 15 at 6.3/s, rejections start ~23 s) + **~4 s** (the 15 s reject ratio climbs past 5%; pending at 27 s) + **10 s** `for:` → 37 s. Clear delay 14 s: the last rejection is at ~60 s, and the 15 s window still contains it until ~75 s (no `for:` on the way out) → 74 s. **5 s window**: fires ~3 s and clears ~10 s sooner, but one bursty second of rejections becomes a large ratio → false pages. **Flapping**: the wait estimate is an instant value that swings with bursty finishes, and each dip below 1 s resets `for:`; the ratio is averaged over 15 s, so it's smooth.
+4. **Queueing:** 257 requests failed in the crash. Split them with Little's law: how many were inside vLLM at the kill, and how many arrived during the 49 s outage? (Check against 21 + 235.) With a circuit breaker that answers 503 at once while vLLM is down, how many *fail*, and what changes for the user and for the gateway?
+   - **You:** didn't understand. **Worked (Claude):** Little's law twice. **Inside vLLM at the kill** = arrival rate × time per request = 5.1 × ~4.5 s ≈ **23** → measured **21** (broken mid-stream, `KeyError('choices')`). **Arrived during the outage** = arrival rate × outage = 5.1 × ~46 s ≈ **235** → measured **235** (connection closed). 21 + 235 + 1 = 257 ✅. With a circuit breaker: the 21 in flight still fail (they were already inside); the 235 get a **503 in ~1 ms with `Retry-After`** instead of a broken stream. Still failures, but the user knows at once and can retry elsewhere or after vLLM is back, and the gateway holds no connections to a dead server.
+5. Docker restarted vLLM because its process died. What if vLLM **hung** instead (process alive, `/health` timing out)? Who notices, and who restarts it, in Compose? In Kubernetes?
+   - **You:** the requests it's running stay stuck and the waiting queue keeps growing. **Added (¼):** ✅ the 64 slots never free, so the gateway queue grows; the finish rate falls to 0 → estimated wait = ∞ → `little` **rejects everything** (the right call this time). **Who restarts it**: in Compose, **nobody**: the healthcheck marks it `unhealthy` and Docker only reports that. In Kubernetes a **liveness probe** fails → the kubelet kills and restarts the container; a **readiness probe** failing removes the pod from the Service so no traffic is sent to it (Day 22).
+
+_Score: **1.25/5**. Q1 mixed up startup with per-request cost. The Little's-law split (Q4) is the pattern to remember: **in flight = rate × duration**, **lost during an outage = rate × outage length**._
+
+### What I learned
+_(pending: by voice)_
+

@@ -1,0 +1,14 @@
+# Day 21: Prometheus INSIDE the stack. It finds the others by their Compose service names (Docker's DNS).
+global:
+  scrape_interval: 1s          # production: 15-30 s. 1 s here because the experiment's phases last ~1 minute
+  evaluation_interval: 1s      # how often alert rules are checked
+
+rule_files: [alerts.yml]
+
+scrape_configs:
+  - job_name: vllm
+    static_configs:
+      - targets: ["vllm:8000"]
+  - job_name: gateway
+    static_configs:
+      - targets: ["gateway:9000"]

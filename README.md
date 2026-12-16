@@ -20,7 +20,8 @@ engine/      Week 1: my own serving engine (request anatomy, naive / static / co
 vllm/        Week 2: vLLM experiments (Days 8-12) + observability/ (Prometheus + Grafana stack)
 quant/       Week 3: int4 quantization (Days 14-15), SGLang vs vLLM (Day 16)
 triton/      Week 3: NVIDIA Triton, dynamic batching and its knobs on an embedding model (Days 17-18)
-gateway/     Week 4: LLM gateway with admission control (Day 20), then the Compose stack and Helm chart
+gateway/     Week 4: LLM gateway with admission control (Day 20) and its Dockerfile
+stack/       Week 4: Docker Compose stack - gateway + vLLM + Prometheus + Grafana, alerts, crash drill (Day 21)
 loadgen/     load generator used by every benchmark (closed / open loop, TTFT / TPOT / ITL percentiles, goodput) + mock server
 ```
 

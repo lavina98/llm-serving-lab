@@ -1,0 +1,45 @@
+# Day 21: alerts for the whole stack. Prometheus checks each rule every second (evaluation_interval).
+#   expr   a PromQL expression: the alert is "active" for every series it returns
+#   for    how long it must stay active before it FIRES (until then it's "pending")
+# Check:  day21.py runs `promtool check rules` on this file.
+groups:
+  - name: stack
+    interval: 1s
+    rules:
+      # ---- worked examples (Claude)
+      - alert: VLLMDown
+        expr: up{job="vllm"} == 0
+        for: 5s
+        labels: {severity: page}
+        annotations: {summary: "Prometheus can't scrape vLLM. 5 s so one slow scrape doesn't page; prod: 1-2 min"}
+      - alert: GatewayDown
+        expr: up{job="gateway"} == 0
+        for: 5s
+        labels: {severity: page}
+        annotations: {summary: "Prometheus can't scrape the gateway: every client request is failing"}
+      - alert: UpstreamErrors
+        expr: rate(gateway_upstream_errors_total[15s]) > 0
+        for: 5s
+        labels: {severity: page}
+        annotations: {summary: "Requests are breaking between the gateway and vLLM (vLLM crashed or restarting)"}
+
+      # ---- YOUR PART (2 rules). Replace each TODO. Metrics you have (see GET localhost:9000/metrics):
+      #   gateway_admitted_total, gateway_rejected_total   counters (only go up: use rate(...[15s]))
+      #   gateway_queue_length, gateway_inflight           gauges
+      #   gateway_estimated_wait_seconds                   gauge, queue / finish rate (Little's law)
+      #
+      # 1. GatewayShedding: "more than X% of requests in the last 15 s got a 429". A RATIO:
+      #    rejected per second / (admitted per second + rejected per second). Pick X and `for`.
+      - alert: GatewayShedding
+        expr: sum(rate(gateway_rejected_total[15s])) / (sum(rate(gateway_admitted_total[15s])) + sum(rate(gateway_rejected_total[15s]))) > 0.05
+        for: 10s
+        labels: {severity: page}
+        annotations: {summary: "(Claude) >5% of users got a 429 for 10 s: real overload, not one burst. Healthy traffic rejects 0%"}
+      # 2. GatewayWaitHigh: "a request arriving now would wait more than Y seconds in the gateway".
+      #    One gauge, one threshold. The 'little' policy rejects above 1.5 s: pick Y and `for` so this
+      #    warns BEFORE shedding starts (or explain why you chose otherwise).
+      - alert: GatewayWaitHigh
+        expr: gateway_estimated_wait_seconds > 1
+        for: 5s
+        labels: {severity: ticket}
+        annotations: {summary: "(Claude) 1 s = 2/3 of the 1.5 s budget: warns as the queue nears the point where shedding starts"}

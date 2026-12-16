@@ -1,0 +1,4 @@
+# What the gateway container needs (gateway.py only). Same versions as the Windows venv the gateway was tested with.
+fastapi==0.143.3
+uvicorn==0.35.0
+httpx==0.28.1

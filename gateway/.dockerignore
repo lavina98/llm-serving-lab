@@ -1,0 +1,6 @@
+__pycache__/
+logs/
+results/
+*.png
+day20.py
+NOTES.md

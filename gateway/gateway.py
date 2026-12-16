@@ -104,6 +104,7 @@ class State:
         self.inflight = 0           # forwarded to vLLM, not finished
         self.admitted = 0
         self.rejected = 0
+        self.upstream_errors = 0    # Day 21: requests that broke between the gateway and vLLM
         self.finished = deque()     # finish times (monotonic), trimmed to the window
 
     def rate(self) -> float:
@@ -115,7 +116,7 @@ class State:
     def stats(self) -> dict:
         r = self.rate()
         return {"policy": self.args.policy, "waiting": self.waiting, "inflight": self.inflight,
-                "admitted": self.admitted, "rejected": self.rejected, "finish_rate": r,
+                "admitted": self.admitted, "rejected": self.rejected, "upstream_errors": self.upstream_errors, "finish_rate": r,
                 "estimated_wait_s": estimate_wait(self.waiting, r)}
 
 
@@ -147,6 +148,7 @@ def build_app(args):
             "# TYPE gateway_inflight gauge", f"gateway_inflight {s['inflight']}",
             "# TYPE gateway_admitted_total counter", f"gateway_admitted_total {s['admitted']}",
             "# TYPE gateway_rejected_total counter", f"gateway_rejected_total {s['rejected']}",
+            "# TYPE gateway_upstream_errors_total counter", f"gateway_upstream_errors_total {s['upstream_errors']}",
             "# TYPE gateway_finish_rate gauge", f"gateway_finish_rate {s['finish_rate']}",
             "# TYPE gateway_estimated_wait_seconds gauge", f"gateway_estimated_wait_seconds {'+Inf' if math.isinf(w) else w}",
         ]
@@ -175,6 +177,9 @@ def build_app(args):
                 async with upstream.stream("POST", "/v1/completions", json=body) as r:
                     async for chunk in r.aiter_raw():
                         yield chunk
+            except Exception:
+                st.upstream_errors += 1
+                raise
             finally:
                 st.inflight -= 1
                 st.finished.append(time.monotonic())
@@ -192,6 +197,7 @@ def build_app(args):
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--upstream", default="http://127.0.0.1:8000")
+    ap.add_argument("--host", default="127.0.0.1", help="127.0.0.1 = this machine only; 0.0.0.0 = every interface (needed in a container)")
     ap.add_argument("--port", type=int, default=9000)
     ap.add_argument("--policy", choices=("none", "fixed", "little"), default="little")
     ap.add_argument("--max-inflight", type=int, default=64, help="= vLLM --max-num-seqs")
@@ -200,7 +206,7 @@ def main():
     ap.add_argument("--window", type=float, default=5.0, help="finish-rate window (s)")
     args = ap.parse_args()
     import uvicorn
-    uvicorn.run(build_app(args), host="127.0.0.1", port=args.port, log_level="warning")
+    uvicorn.run(build_app(args), host=args.host, port=args.port, log_level="warning")
 
 
 if __name__ == "__main__":

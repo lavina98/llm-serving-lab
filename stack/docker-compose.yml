@@ -1,0 +1,100 @@
+# Day 21: the whole serving stack, one command.
+#
+#   client --> gateway :9000 --> vllm :8000 (GPU)        prometheus :9090 scrapes both    grafana :3000 shows it
+#
+# Run from WSL (the model is on WSL's disk, mounted from ${HOME}/models):
+#   cd /mnt/c/.../llm-serving-lab/stack
+#   docker compose up -d --build        start (or rebuild the gateway after editing it)
+#   docker compose ps                   state + health of each service
+#   docker compose logs -f vllm         follow one service's log
+#   docker compose down                 stop and remove the containers (add -v to also delete the volumes)
+# day21.py does all of this for you.
+
+services:
+  vllm:
+    image: vllm/vllm-openai:v0.34.0          # same vLLM version as the WSL venv used in Weeks 2-3
+    command:                                  # the image's ENTRYPOINT is `vllm serve`; these are its arguments
+      - /models/Qwen2.5-1.5B-Instruct
+      - --served-model-name=qwen
+      - --gpu-memory-utilization=0.85
+      - --max-model-len=4096
+      - --max-num-seqs=64                     # = the gateway's --max-inflight
+      - --disable-prefix-caching              # Day 14 settings, so the numbers compare with Day 20
+    environment:
+      HF_HUB_OFFLINE: "1"                     # never try to download: the weights are mounted
+    volumes:
+      - ${HOME}/models:/models:ro             # 3 GB of weights from WSL's disk, read-only
+      - vllm-cache:/root/.cache               # torch.compile / CUDA graph cache: survives restarts
+    ports: ["8000:8000"]                      # published only so day21.py can measure vLLM directly
+    ipc: host                                 # vLLM's workers share memory; Docker's default /dev/shm (64 MB) is too small
+    deploy:
+      resources:
+        reservations:
+          devices: [{driver: nvidia, count: 1, capabilities: [gpu]}]
+    healthcheck:                              # "ready to serve", checked by Docker every 5 s
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 3
+      start_period: 300s                      # failures while loading the model don't count
+    restart: unless-stopped                   # if the process dies, Docker starts it again
+
+  # ---- YOUR PART: the `gateway` service (~12 lines). Write it here, at this indentation.
+  #   build         the gateway/ folder (your Dockerfile), relative to this file
+  #   command       the flags for gateway.py:
+  #                   --upstream  vLLM's address AS SEEN FROM INSIDE THE STACK (service name, not 127.0.0.1:
+  #                               inside a container 127.0.0.1 is that container itself)
+  #                   --host 0.0.0.0  (listen on every interface, or the published port reaches nothing)
+  #                   --policy little --wait-budget 1.5 --max-inflight 64
+  #   ports         publish 9000 to the host
+  #   depends_on    start only after vllm is HEALTHY (not merely started). Look up the long form:
+  #                 depends_on: {vllm: {condition: ...}}
+  #   healthcheck   like vllm's, against the gateway's /health on 9000 (python:3.11-slim has no curl)
+  #   restart       unless-stopped
+  # Check: day21.py reads `docker compose config` and checks each of these.
+
+  # (written by Claude at your request)
+  gateway:
+    build: ../gateway                         # gateway/Dockerfile
+    command: ["--upstream", "http://vllm:8000",   # vLLM by its service name: Docker's DNS on the stack's network
+              "--host", "0.0.0.0", "--port", "9000",
+              "--policy", "little", "--wait-budget", "1.5", "--max-inflight", "64"]
+    ports: ["9000:9000"]
+    depends_on:
+      vllm: {condition: service_healthy}      # "started" isn't enough: vLLM needs ~1 min to load before /health is OK
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:9000/health', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 3
+    restart: unless-stopped
+
+  prometheus:
+    image: prom/prometheus:latest
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --web.enable-lifecycle                # POST /-/reload re-reads alerts.yml
+      - --storage.tsdb.retention.time=2d
+    volumes:
+      - ./prometheus:/etc/prometheus:ro
+      - prom-data:/prometheus
+    ports: ["9090:9090"]
+    restart: unless-stopped
+
+  grafana:
+    image: grafana/grafana:latest
+    environment:
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Admin
+      GF_AUTH_DISABLE_LOGIN_FORM: "true"
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/stack.json
+    volumes:
+      - ./grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./grafana/dashboards:/var/lib/grafana/dashboards:ro
+    ports: ["3000:3000"]
+    depends_on: [prometheus]
+    restart: unless-stopped
+
+volumes:
+  vllm-cache:
+  prom-data:

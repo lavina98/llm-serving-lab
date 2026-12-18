@@ -1,0 +1,11 @@
+# The weights, on a volume every vLLM pod mounts read-only (filled once by a download Job, not shown).
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ .Release.Name }}-models
+  labels: {{- include "llm.labels" . | nindent 4 }}
+spec:
+  accessModes: [ReadOnlyMany]
+  resources:
+    requests:
+      storage: {{ .Values.model.pvcSize }}

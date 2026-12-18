@@ -1,0 +1,20 @@
+{{- if .Values.autoscaling.enabled }}
+# Needs prometheus-adapter in the cluster, configured to serve gateway_estimated_wait_seconds as an External metric.
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: {{ .Release.Name }}-vllm
+  labels: {{- include "llm.labels" . | nindent 4 }}
+spec:
+  scaleTargetRef: {apiVersion: apps/v1, kind: Deployment, name: {{ .Release.Name }}-vllm}
+  minReplicas: {{ .Values.autoscaling.minReplicas }}
+  maxReplicas: {{ .Values.autoscaling.maxReplicas }}
+  metrics:
+    - type: External
+      external:
+        metric: {name: gateway_estimated_wait_seconds}
+        target: {type: Value, value: {{ .Values.autoscaling.targetWaitSeconds | quote }}}
+  behavior:
+    scaleUp: {stabilizationWindowSeconds: {{ .Values.autoscaling.scaleUpStabilizationSeconds }}}
+    scaleDown: {stabilizationWindowSeconds: {{ .Values.autoscaling.scaleDownStabilizationSeconds }}}
+{{- end }}

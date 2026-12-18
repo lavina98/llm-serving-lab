@@ -1,0 +1,6 @@
+apiVersion: v2
+name: llm-stack
+description: Day 22 - the Day 21 stack (gateway + vLLM) as Kubernetes objects, with probes and autoscaling
+type: application
+version: 0.1.0
+appVersion: "vllm-0.34.0"

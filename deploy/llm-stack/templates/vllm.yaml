@@ -1,0 +1,49 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}-vllm
+  labels: {{- include "llm.labels" . | nindent 4 }}
+    app.kubernetes.io/name: vllm
+spec:
+  {{- if not .Values.autoscaling.enabled }}
+  replicas: {{ .Values.vllm.replicas }}
+  {{- end }}
+  strategy: {{- toYaml .Values.vllm.strategy | nindent 4 }}
+  selector:
+    matchLabels: {app.kubernetes.io/name: vllm, app.kubernetes.io/part-of: {{ .Release.Name }}}
+  template:
+    metadata:
+      labels: {app.kubernetes.io/name: vllm, app.kubernetes.io/part-of: {{ .Release.Name }}}
+      annotations: {prometheus.io/scrape: "true", prometheus.io/port: "8000"}
+    spec:
+      containers:
+        - name: vllm
+          image: {{ .Values.vllm.image }}
+          args:
+            - {{ .Values.model.path }}
+            {{- range .Values.vllm.args }}
+            - {{ . }}
+            {{- end }}
+          env: [{name: HF_HUB_OFFLINE, value: "1"}]
+          ports: [{name: http, containerPort: 8000}]
+          resources: {{- toYaml .Values.vllm.resources | nindent 12 }}
+          startupProbe: {{- include "llm.probe" .Values.vllm.probes.startup | nindent 12 }}
+          readinessProbe: {{- include "llm.probe" .Values.vllm.probes.readiness | nindent 12 }}
+          livenessProbe: {{- include "llm.probe" .Values.vllm.probes.liveness | nindent 12 }}
+          volumeMounts:
+            - {name: models, mountPath: /models, readOnly: true}
+            - {name: shm, mountPath: /dev/shm}          # Compose used ipc: host; Kubernetes: a RAM-backed volume
+      volumes:
+        - name: models
+          persistentVolumeClaim: {claimName: {{ .Release.Name }}-models, readOnly: true}
+        - name: shm
+          emptyDir: {medium: Memory, sizeLimit: 2Gi}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: vllm                         # same DNS name as in Compose: the gateway's --upstream doesn't change
+  labels: {{- include "llm.labels" . | nindent 4 }}
+spec:
+  selector: {app.kubernetes.io/name: vllm, app.kubernetes.io/part-of: {{ .Release.Name }}}
+  ports: [{name: http, port: 8000, targetPort: http}]

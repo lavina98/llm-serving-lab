@@ -12,7 +12,7 @@ Same laptop (RTX 3050 8 GB), same load generator, Qwen2.5-1.5B-Instruct bf16 on 
 |---|---|---|
 | 20 | Gateway: 64-slot cap, three admission policies (none / fixed / Little's law) under a traffic spike |✅ |
 | 21 | Docker Compose stack: gateway + vLLM + Prometheus + Grafana, gateway metrics and alerts |✅ |
-| 22 | Helm chart: Deployments, Services, probes, GPU requests, HPA on queue length (lint + template) | |
+| 22 | Helm chart: Deployments, Services, probes, GPU requests, HPA on queue length (lint + template) |✅ |
 | 23 | Final benchmark through the full stack + architecture diagram | |
 | 24 | README, resume bullets, final quiz | |
 
@@ -257,3 +257,110 @@ _Score: **1.25/5**. Q1 mixed up startup with per-request cost. The Little's-law 
 ### What I learned
 _(pending: by voice)_
 
+
+---
+
+## Day 22: the stack as a Helm chart (`deploy/day22.py`, `deploy/llm-stack/`)
+
+Compose runs a stack on **one machine**. Kubernetes runs it on a **cluster**: it decides which node gets each pod, restarts what's stuck, replaces old versions with new ones, and adds replicas under load. Helm packages those objects as one chart with a `values.yaml` of knobs. Three knobs decide whether an LLM service survives production, and today you set them: **probes**, **rollout strategy**, **autoscaling**.
+
+There's no cluster on this laptop. So the chart is checked the way CI checks charts (`helm lint`, `helm template`, **kubeconform** against the Kubernetes 1.32 API, all in Docker), and what your values would *do* is **simulated with Day 21's measurements**: cold start 60 s, restart 49 s, C = 10.2 req/s per replica, the gateway's `little` policy.
+
+### Setup (done by Claude)
+- `deploy/llm-stack/`: `Chart.yaml`, `values.yaml` (your TODOs, with what each knob does), `templates/`:
+  - `vllm.yaml`: Deployment (official image, GPU in `limits`, weights from a read-only volume, `/dev/shm` as a RAM volume instead of Compose's `ipc: host`, Prometheus scrape annotations, the 3 probes from your values) + Service `vllm` (same DNS name as in Compose)
+  - `gateway.yaml`: Deployment + `LoadBalancer` Service (the one entry point)
+  - `hpa.yaml`: autoscaling/v2 HPA on the External metric `gateway_estimated_wait_seconds` (needs prometheus-adapter in a real cluster)
+  - `models-pvc.yaml`: the weights volume (ReadOnlyMany)
+- `deploy/day22.py`: check (lint, template, kubeconform, values sensible), then
+  - **A.** probes: does vLLM survive its own cold start? A hang at 5.1 req/s: when noticed, when serving again, how many lost
+  - **B.** rollout of a new version on a 1-GPU node: yours vs the alternatives
+  - **C.** HPA, fluid simulation: the Day 20 spike (40 s) and a long one (5 min) at 1.6 C: 1 replica vs your HPA vs your HPA when the node must first pull the 25.7 GB image
+
+### Tasks
+- [ ] Read (~25 min):
+  - [Kubernetes: liveness, readiness and startup probes](https://kubernetes.io/docs/concepts/configuration/liveness-readiness-startup-probes/)
+  - [Deployments: strategy, maxSurge, maxUnavailable](https://kubernetes.io/docs/concepts/workloads/controllers/deployment/#strategy)
+  - [Horizontal Pod Autoscaling: the algorithm and `behavior`](https://kubernetes.io/docs/tasks/run-application/horizontal-pod-autoscale/#algorithm-details)
+- [ ] Predictions (below), **before** running
+- [ ] YOUR PART: the TODOs in `deploy/llm-stack/values.yaml` (9 numbers / choices)
+- [ ] `cd deploy` → `python day22.py` (~1 min); look at `helm template` output once (`docker run --rm -v "${PWD}:/apps" -w /apps alpine/helm:3.17.3 template llm llm-stack`, in PowerShell from `deploy/`)
+- [ ] Questions, "What I learned"
+
+### Predictions (before running)
+Setup facts:
+- vLLM: **60 s** from container start to healthy (cold), **49 s** after a crash. Capacity **10.2 req/s** per replica; at 5.1 req/s a request takes ~4.5 s
+- Probes run every `periodSeconds` and act after `failureThreshold` failures in a row. **startup** fails → container killed; **readiness** fails → no traffic, not restarted; **liveness** fails → killed and restarted
+- The node has **one GPU**. Kubernetes' default strategy is RollingUpdate 25% / 25%, which with 1 replica means maxSurge **1**, maxUnavailable **0**
+- The HPA looks every **15 s**: desired = ceil(replicas × metric ÷ target). The metric (estimated wait) can't exceed **1.5 s** (the gateway sheds above that)
+
+1. **Startup probe:** with `periodSeconds 10, failureThreshold 3`, what happens to vLLM, every time? What budget do you pick, and why not simply 1 hour?
+   - **You:** the container gets killed. Measure how long vLLM takes to start and set the budget above that, but not much more: if it errors out early, it still waits for the whole budget before being killed. ~100 s each → budget **300 s**.
+2. **Queueing, a hang:** vLLM hangs (alive, `/health` stops answering) at 5.1 req/s. With your liveness numbers, it's killed at ___ s, serving again at ___ s (+49 s restart). Requests lost ≈ in flight + rate × outage = ___.
+   - **You:** liveness failing = the container isn't responding; check every **2 s**. Serving again +49 s ✅. Lost = in flight + rate × outage (formula correct; no numbers).
+3. **Rollout on one GPU:** with the default strategy, what happens to a new version? With `Recreate`, how long is vLLM down and how many requests are lost at 5.1 req/s? What would you need for zero downtime?
+   - **You:** a new pod is created; during the rollout there are 2, then the old one is deleted. With `Recreate` there's downtime, **49 s** → ~49 × 5.1 ≈ **250** lost. Zero downtime needs more maxSurge.
+4. **Queueing, autoscaling the Day 20 spike** (1.6 C for 40 s): the HPA asks for a 2nd pod at ~___ s; it serves at ~___ s (+60 s start). Does it reduce rejections? For the **5-minute** spike: rejections before the new pod is ready ≈ excess × time = ___; after it?
+   - **You:** the new pod takes 60 s to start, so it only helps after that. Before it's up: ~0.6 C extra ≈ **6 req/s × 60 s = 360** rejected.
+5. **Scale-down:** with Kubernetes' default 300 s scale-down stabilization, how long do the extra GPUs stay after the spike? What goes wrong with 0 s? And if the node has to pull the 25.7 GB image first (~4 min), what's autoscaling worth for a 5-minute spike?
+   - **You:** default: maybe fine. With 0 s, pods whose GPUs aren't used get deleted. If the pod lands on a node that already has the image, the pull is fast; for new nodes, pre-pull the image so pods launch fast.
+
+_Values: yours (startup 60 s × 3, readiness 30 s × 1, liveness 2 s × 1, default RollingUpdate, HPA 1–2 pods, target 15 s, up 0 s / down 300 s). One fix by Claude: `strategy: RollingUpdate` → `{type: RollingUpdate}` (Kubernetes wants an object)._
+
+### Predictions vs actual
+_Run Dec 19. Score ~2.5/5._
+
+| | Predicted | Actual (simulated with Day 21's numbers) |
+|---|---|---|
+| **1.** 30 s startup budget | killed ✅ | killed at 30 s, every time (CrashLoopBackOff) |
+| your budget | 300 s ("100 s each") | you set 60 s × 3 = 180 s ✅ fits; but serving at **90 s** although vLLM is ready at 60 |
+| **2.** hang: killed / serving again / lost | check every 2 s; +49 s ✅; formula ✅ | killed at **2 s**, serving at **92 s**, **~493** lost |
+| **3.** default strategy on 1 GPU | 2 pods, then the old one deleted | **STUCK**: the new pod is Pending (no free GPU), the new version never runs |
+| `Recreate` downtime / lost | 49 s / ~250 | **~90 s / ~483** (a new pod cold-starts, and your probes add 30 s) |
+| zero downtime | more maxSurge | maxSurge 1 **and a free GPU** (with 2 GPUs: 0 downtime) |
+| **4.** before the new pod helps | 6 req/s × 60 s = 360 | your HPA **never scaled** (target 15 s); with target 0.5 s (Claude's run): 2nd pod asked at 75 s, serving at 142 s → ~6.1 × 82 ≈ **500** rejected before it |
+| **5.** scale-down / image pull | pre-pull ✅ | with a 4 min pull, the long spike's HPA gave **nothing** (21% rejected, same as 1 replica) and the pods arrived after the spike |
+
+- **Q1 (¾)**: the rule is right (above the measured start, not far above). Mixing up the two knobs cost 30 s: the period is *how often you look*, so a 60 s period sees "ready" only at the next look. 5 s × 36 = the same 180 s, serving ~5 s after ready.
+- **Q2 (½)**: formula ✅, numbers missing. 2 s × 1 failure is far too trigger-happy: any 2 s stall (a long prefill, CPU starvation, a slow `/health` under load) **restarts a healthy vLLM**, which costs 49 s of zero capacity.
+- **Q3 (¼)**: "two pods during the rollout" needs two GPUs. On one GPU the second pod can't be scheduled, so a default rolling update never finishes. And `Recreate` makes a *new* pod: a cold start, not the 49 s in-place restart.
+- **Q4 (½)**: excess × time ✅. Add the HPA's detection delay (15 s loop, and the wait has to rise first), and check that the target is one the metric can reach.
+- **Q5 (½)**: pre-pull ✅. 0 s scale-down: a 20 s dip removes a pod, and when traffic returns the replacement needs ~65 s again (flapping).
+
+### Results
+`day22.png`, `results/day22.json`. Chart: lint ✅, kubeconform 6/6 valid (PVC, 2 Services, 2 Deployments, HPA).
+
+**A. Probes (yours)**: startup budget 180 s fits the 60 s cold start; serving at ~90 s (startup check at 60 s, then the first readiness check 30 s later). A hang: liveness kills at ~2 s, readiness would have removed it at ~30 s; serving again at ~92 s; **~493 requests lost** (23 in flight + 5.1/s × 92 s).
+
+**B. Rollout on 1 GPU**: default RollingUpdate (yours) → **stuck**, new version never runs; maxSurge 0 / maxUnavailable 1 or `Recreate` → ~90 s down, ~483 lost; default with 2 GPUs → 0 downtime.
+
+**C. Autoscaling** (sent / rejected / goodput / GPU-minutes):
+
+| Scenario | 1 replica | Your HPA (target 15 s, max 2) | Claude's (target 0.5 s, max 3) | Claude's + 4 min image pull |
+|---|---|---|---|---|
+| Day 20 spike (40 s) | 231 rej (7%), 6.49, 8.3 GPU-min | same: never scaled | same rejections, **19.8 GPU-min** (3 pods arrive after the spike) | same, 19.8 GPU-min |
+| Long spike (5 min) | 1,825 rej (21%), 7.51, 15.0 | same: never scaled | **488 rej (6%), 8.99**, 27.5 | 1,825 rej (21%), 7.51, 35.0 |
+
+### Notes (Claude)
+- **Your HPA could never fire.** The metric (estimated wait) is capped at 1.5 s by the gateway's own shedding, and the target was 15 s: desired = ceil(1 × 1.5 / 15) = 1, always. An autoscaling target must be a value the metric actually reaches *before* users suffer. With 0.5 s: ceil(1 × 1.5 / 0.5) = 3 pods.
+- **Autoscaling can't catch a spike shorter than the pod start.** The 40 s spike was over before the 2nd pod (67 s to serve) arrived: 0 rejections saved, 2.4× the GPU-minutes. For a 5-minute spike it cut rejections 21% → 6%. If the node must first pull the 25.7 GB image, the pods arrive after even the 5-minute spike: nothing saved, 2.3× the cost. **For LLMs, autoscaling handles trends (the daily curve), not bursts; admission control handles bursts.**
+- **The HPA overshoots**: the metric stays at 1.5 s while the new pods are still starting, so it keeps asking (3 pods, not the 2 that would do). `scaleUp` stabilization or a `policies` rate limit tames that.
+- **A GPU makes rollouts a capacity question.** Kubernetes' default (surge 1, unavailable 0) assumes a spare slot for one more pod. With one GPU, either you keep a spare GPU for rollouts, or you accept downtime (`Recreate`), or you run 2+ replicas and roll one at a time at reduced capacity.
+- **Probe periods are latency.** Your 60 s startup and 30 s readiness periods turned a 60 s start into 90 s. Every rollout, restart and scale-up pays that.
+
+### Questions
+1. vLLM was ready at 60 s but served at 90 s with your probes. Where did the 30 s go? Pick startup and readiness numbers that keep the 180 s budget but serve within ~5 s of ready.
+   - **Answer (Claude, at your request):** probes only *look* every period. Startup looked at 60 s (passed), then readiness made its first look 30 s later → 90 s. Fix: startup **5 s × 36** (same 180 s budget) and readiness **5 s × 2** → passes at 60 s, in the Service at ~65 s.
+2. Your liveness probe restarts vLLM after one 2 s failure. Name a real event that would restart a *healthy* vLLM. **Queueing:** if that happens in the middle of the Day 20 spike (16 req/s arriving), how many requests are lost during the 49 s restart, and what happens to the gateway's queue?
+   - **Answer (Claude):** a long prefill or a burst of new prompts can stall the event loop for > 2 s; CPU throttling or a slow `/health` under load does the same → the kubelet kills a *working* vLLM. Mid-spike: 16.3 req/s × 49 s ≈ **800** arrivals with zero capacity, plus the ~64 running ones lost. The gateway's finish rate drops to 0 → estimated wait = ∞ → `little` rejects everything (or, with today's code, upstream errors inflate the finish rate and it admits into a dead server, Day 21). Liveness should only catch a **real** hang: e.g. 10 s × 3 = 30 s.
+3. Your HPA never scaled. Why, in one line? What target would you choose, and how many pods does the HPA ask for when the gateway is shedding (metric = 1.5 s)?
+   - **Answer (Claude):** the metric (estimated wait) can never exceed 1.5 s because the gateway sheds above that, so a 15 s target is never reached: desired = ceil(1 × 1.5 / 15) = 1. Choose a target well below the shedding budget, e.g. **0.5 s** (a third of it): when shedding, desired = ceil(1 × 1.5 / 0.5) = **3** pods.
+4. **Queueing:** with target 0.5 s, the 5-minute spike still had 488 rejections. Where in time did they happen? Check it with excess × time (excess = 0.6 C ≈ 6.1 req/s; the HPA asks at 75 s, the pod serves at 142 s, the spike starts at 60 s).
+   - **Answer (Claude):** all of them **before the 2nd pod was serving**, 60 → 142 s. In that window: ~3 s to fill the queue, then 6.1 req/s × ~79 s ≈ **480** ✅ (488). After 142 s, 2–3 pods = 20–30 req/s of capacity > 16.3 arriving: 0 rejections. The delay is the HPA noticing (the wait must rise, next 15 s loop → asks at 75 s) + 67 s of pod start.
+5. You need zero-downtime rollouts for vLLM on GPU nodes. Give two ways, and what each costs.
+   - **Answer (Claude):** (1) **A spare GPU for the surge**: maxSurge 1, maxUnavailable 0; the new pod starts on the spare GPU, the old one goes once the new one is ready. Cost: one idle GPU per node pool, all the time (or a cluster autoscaler adding a node, + minutes). (2) **N ≥ 2 replicas, maxSurge 0, maxUnavailable 1**: replace one pod at a time. Cost: capacity drops to (N−1)/N for ~65 s per pod, so the gateway sheds more during rollouts; schedule them off-peak. (Blue-green = a full second set of GPUs during the switch: the most expensive.)
+
+_Score: Q1–5 answered by Claude at your request._
+
+### What I learned
+_(pending: by voice)_

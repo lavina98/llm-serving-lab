@@ -22,6 +22,7 @@ quant/       Week 3: int4 quantization (Days 14-15), SGLang vs vLLM (Day 16)
 triton/      Week 3: NVIDIA Triton, dynamic batching and its knobs on an embedding model (Days 17-18)
 gateway/     Week 4: LLM gateway with admission control (Day 20) and its Dockerfile
 stack/       Week 4: Docker Compose stack - gateway + vLLM + Prometheus + Grafana, alerts, crash drill (Day 21)
+deploy/      Week 4: Helm chart (probes, rollout strategy, HPA on the gateway's wait), validated and simulated (Day 22)
 loadgen/     load generator used by every benchmark (closed / open loop, TTFT / TPOT / ITL percentiles, goodput) + mock server
 ```
 

@@ -1,0 +1,65 @@
+# Day 22: everything a cluster operator would tune lives here; templates/ turns it into Kubernetes objects.
+#   helm template llm-stack .      print the objects        helm lint .     check the chart
+# Measured on Day 21 (use these for YOUR PART):
+#   vLLM cold start (empty compile cache) 62 s to healthy; restart after a crash (cache kept) 49 s
+#   capacity C = 10.2 req/s per vLLM replica (64 slots); one request ~6 s at full load
+#   this node has ONE GPU
+
+model:
+  name: qwen
+  path: /models/Qwen2.5-1.5B-Instruct
+  pvcSize: 10Gi                      # weights (3 GB) on a volume shared by every vLLM pod (ReadOnlyMany)
+
+vllm:
+  image: vllm/vllm-openai:v0.34.0
+  replicas: 1                        # the starting count; the HPA below changes it
+  args:
+    - --served-model-name=qwen
+    - --gpu-memory-utilization=0.85
+    - --max-model-len=4096
+    - --max-num-seqs=64
+    - --disable-prefix-caching
+  resources:
+    requests: {cpu: "4", memory: 8Gi}
+    limits: {nvidia.com/gpu: 1, memory: 12Gi}   # GPUs go in limits; the scheduler only places the pod on a node with a free one
+
+  # ---- YOUR PART 1: probes (all on GET /health :8000). Kubernetes checks each every periodSeconds and acts after
+  #      failureThreshold failures in a row:
+  #   startup    runs first, from container start. Until it succeeds the other two are off. If it fails
+  #              failureThreshold times, the kubelet KILLS the container (and restarts it).
+  #              -> periodSeconds x failureThreshold = the longest a start may take.
+  #   readiness  after startup: failing = "don't send me traffic" (removed from the Service), NOT restarted.
+  #   liveness   after startup: failing = "I'm stuck" -> the kubelet kills and restarts the container.
+  probes:
+    startup:   {periodSeconds: 60, failureThreshold: 3}
+    readiness: {periodSeconds: 30, failureThreshold: 1}
+    liveness:  {periodSeconds: 2, failureThreshold: 1}
+
+  # ---- YOUR PART 2: how a new version replaces the old one, on a node with ONE GPU.
+  #   {type: Recreate}                                            kill all old pods, then start the new ones
+  #   {type: RollingUpdate, rollingUpdate: {maxSurge: S, maxUnavailable: U}}
+  #       S = extra pods allowed ABOVE replicas during the update; U = pods allowed to be missing.
+  #       (Kubernetes' default is 25% / 25%: with 1 replica that rounds to S = 1, U = 0.)
+  strategy: {type: RollingUpdate}     # Claude: was the bare word RollingUpdate; Kubernetes wants an object (no rollingUpdate = default 25% / 25%)
+
+gateway:
+  image: llm-gateway:day21           # the image built on Day 21 (pushed to a registry in a real cluster)
+  replicas: 1                        # each replica caps vLLM at --max-inflight on its own: 2 gateways = 128 to vLLM
+  args: ["--host", "0.0.0.0", "--port", "9000", "--policy", "little", "--wait-budget", "1.5", "--max-inflight", "64"]
+  resources:
+    requests: {cpu: 500m, memory: 256Mi}
+    limits: {memory: 512Mi}
+
+# ---- YOUR PART 3: autoscale vLLM on the gateway's estimated wait (Little's law: queue / finish rate), served to
+#      the HPA as an External metric by prometheus-adapter. Every 15 s the HPA computes
+#          desired = ceil(current replicas x metric / target)
+#      then the stabilization windows smooth it: scale UP to the LOWEST recommendation of the last
+#      scaleUpStabilizationSeconds, scale DOWN only to the HIGHEST of the last scaleDownStabilizationSeconds.
+#      (The gateway's 'little' policy caps the wait at 1.5 s: the metric can't go above that.)
+autoscaling:
+  enabled: true
+  minReplicas: 1
+  maxReplicas: 2
+  targetWaitSeconds: 15            # the estimated wait the HPA steers toward
+  scaleUpStabilizationSeconds: 0  # Kubernetes default 0
+  scaleDownStabilizationSeconds: 300  # Kubernetes default 300

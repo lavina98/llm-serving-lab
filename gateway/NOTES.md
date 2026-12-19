@@ -14,7 +14,7 @@ Same laptop (RTX 3050 8 GB), same load generator, Qwen2.5-1.5B-Instruct bf16 on 
 | 21 | Docker Compose stack: gateway + vLLM + Prometheus + Grafana, gateway metrics and alerts |✅ |
 | 22 | Helm chart: Deployments, Services, probes, GPU requests, HPA on queue length (lint + template) |✅ |
 | 23 | Final benchmark through the full stack + architecture diagram |✅ |
-| 24 | README, resume bullets, final quiz | |
+| 24 | README, resume bullets, final quiz |✅ |
 
 ---
 
@@ -464,3 +464,19 @@ Answer by voice, with numbers. Each question is worth 1.
 8. **(Week 4, queueing)** 8 req/s, each request takes 5 s, vLLM is down for 40 s. How many requests fail? With a circuit breaker, which of them still fail, and what changes for the rest?
 9. **(Week 4)** Why doesn't autoscaling help with a 40 s spike on this stack, and what does? When *is* autoscaling worth it?
 10. **(Week 4)** A default Kubernetes rolling update of a 1-replica vLLM on a 1-GPU node: what happens? Give two fixes and their costs.
+
+### Quiz: your answers (by voice) and scores
+| # | Your answer | Correct answer | Score |
+|---|---|---|---|
+| 1 | Mixed: short ones leave, newcomers join, nobody waits for the longest. Uniform: static wastes nothing; continuous pauses decodes for each newcomer's prefill | ✅ (+ per-step bookkeeping) | 1 |
+| 2 | 2 × 28 × 128 × 2 = 14,336 B; 768 tokens → ~10.5 MB; ~390 requests | Missed the **2 KV heads**: 2 × 28 × 2 × 128 × 2 = **28,672 B**; 768 × 28 KB ≈ 21 MiB; 4 GiB ÷ 21 MiB ≈ **195** | ½ |
+| 3 | Waves wait 0 / 6 / 12 / 18 s, average ~9 s; throughput "~7" | That's only the first minute. Steady state: X = slots ÷ service = 16 ÷ 6 = **2.67 req/s**; loop = 64 ÷ 2.67 = 24 s → wait = 24 − 6 = **18 s** (= 6 × (64/16 − 1)) | ¼ |
+| 4 | More KV read with more users; weights must be expanded (dequantized) | Plus the frame: 1 user is **memory-bound** (fewer weight bytes → 2.35×); 64 users is **compute-bound**, KV reads aren't shrunk, dequant adds compute → 1.22× | ½ |
+| 5 | 64 ÷ 1,350 = 47 ms ✅; more batching gets p99 to 20 ms | No knob can: the *average* is 47 ms and batching already maxed throughput (compute-bound). Fix: less work per request (pad to ~30 real tokens, not 128 → ~13 ms), fewer clients or more GPUs | ½ |
+| 6 | Queue 150 ✅; last waits 15 s, then changed to 37 s; drain 150 ÷ 4 ≈ 37 s ✅ | The last one's wait is **15 s** (150 ahead ÷ 10 per second; newcomers queue *behind* them). 37 s is when the whole line is empty | ¾ |
+| 7 | Queue max 20 ✅ ("per second": it's requests); rest: asked for the concept | Full queue → only as many get in as finish (10/s) → rejected (15 − 10) ÷ 15 = **33%**. A fixed cap of 64 rejects the **same 33%** in a long overload, but its admitted wait is 6.4 s (all late); `little` admits only those who'll wait ≤ 2 s. Rejected fraction is set by arrivals; the limit sets the wait | ¼ |
+| 8 | 8 × 40 = 320 fail; with a breaker the queued ones fail, new ones are rejected without reaching vLLM | Plus **in flight**: 8 × 5 = 40 → **360**. With a breaker the 40 in flight still fail; the 320 still aren't served, but get **503 + Retry-After in ~1 ms** instead of hanging, the dead server isn't hammered, clients retry with backoff + jitter after recovery, and failures don't inflate the gateway's finish rate | ½ |
+| 9 | A pod takes time to scale and become ready; the spike is over by then; worth it for longer spikes or faster detection | ✅ ~67 s to serve (+ minutes for a 25.7 GB image pull) vs a 40 s spike. Missing: **admission control** handles the burst; autoscaling is for sustained trends (minutes–hours), and costs GPU-minutes | ¾ |
+| 10 | Without surge, the running requests go down; fix: maxSurge = 1, cost one more GPU | The **default already is** maxSurge 1 / maxUnavailable 0: the new pod stays Pending (no free GPU) and the rollout is **stuck forever**, old pod keeps serving. Fixes: `Recreate` (or unavailable 1, surge 0): ~65–90 s down, ~350–480 requests lost at 5 req/s; or a spare GPU so surge works: pay for an idle GPU; blue-green: a full second set during the switch | ½ |
+
+**Score: 5.5/10. Queueing (Q3, 5, 6, 7, 8): 2.25/5.** Earlier quizzes: Week 1 6.75, Week 2 4.5, Week 3 4.25 (all with queueing as the weakest part). What improved: Little's law is now applied without prompting (Q5, Q6, Day 23 Q2). Still to drill: (1) in a closed loop the **slots** set the throughput; (2) one person's wait = what's **ahead** of them ÷ finish rate, not the whole line; (3) in overload, **what gets rejected is set by arrivals**, the limit only sets the wait; (4) count what's **in flight**, not only what arrives.

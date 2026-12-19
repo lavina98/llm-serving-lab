@@ -13,7 +13,7 @@ Same laptop (RTX 3050 8 GB), same load generator, Qwen2.5-1.5B-Instruct bf16 on 
 | 20 | Gateway: 64-slot cap, three admission policies (none / fixed / Little's law) under a traffic spike |✅ |
 | 21 | Docker Compose stack: gateway + vLLM + Prometheus + Grafana, gateway metrics and alerts |✅ |
 | 22 | Helm chart: Deployments, Services, probes, GPU requests, HPA on queue length (lint + template) |✅ |
-| 23 | Final benchmark through the full stack + architecture diagram | |
+| 23 | Final benchmark through the full stack + architecture diagram |✅ |
 | 24 | README, resume bullets, final quiz | |
 
 ---
@@ -364,3 +364,103 @@ _Score: Q1–5 answered by Claude at your request._
 
 ### What I learned
 _(pending: by voice)_
+
+
+---
+
+## Day 23: the final benchmark (`final/day23.py`)
+
+One end-to-end run of the finished stack (Day 21's Compose: gateway with `little` admission control + vLLM + Prometheus + Grafana), four workloads, the numbers that go in the README and on the resume. Plus the month in one table and the architecture diagram (top-level `README.md`). _Setup, run, README, diagram and month table: Claude, at your request. Yours: the predictions below._
+
+| # | Workload | Path |
+|---|---|---|
+| 1 | **Capacity**: 64 users, closed loop | through the gateway |
+| 2 | **Steady**: open loop (Poisson) at 0.6 C for 60 s | through the gateway |
+| 3 | **Spike**: 0.6 C → 1.6 C for 40 s → 0.6 C | straight to vLLM (no admission control) |
+| 4 | **Spike**: the same arrivals | through the gateway |
+
+### Predictions (before looking at the results)
+Setup facts: Day 21 in the same stack: C = 10.22 req/s, TPOT 16.0 ms at 1 user and 22.6 ms at 64; Day 20 spike: `none` goodput 1.93, `little` 6.66; a request is 64 prompt tokens + 256 output tokens.
+
+1. **Capacity:** C ≈ ___ req/s; TTFT p50 ≈ ___ ms; TPOT p50 ≈ ___ ms. Why isn't TTFT ~26 ms like with 1 user?
+2. **Queueing, steady 0.6 C (≈ 6.1 req/s):** how many requests are inside vLLM at once, on average? (Little's law: L = λ × W, W ≈ 256 × TPOT at that load.) Any rejections? TTFT p50 ≈ ___ ms.
+3. **Spike straight to vLLM:** goodput ≈ ___ req/s, TTFT max ≈ ___ s. (vLLM queues internally instead of in the gateway: same or different from Day 20's `none`?)
+4. **Spike through the gateway:** goodput ≈ ___ req/s, rejected ≈ ___ %.
+5. **The one-line headline:** "the gateway gives ___× the goodput of vLLM alone under a 1.6× spike, by rejecting ___% of requests."
+
+**Your answers (by voice):**
+1. With 64 users everything takes longer (26 → ~40, units mixed up: 1-user TTFT is 26 *ms*); TPOT higher; throughput higher. TTFT is slower because all 64 prefills happen together, more compute.
+2. Assumed TPOT 5 ms → time per request 256 × 5 = 1.28 s → L = 6.1 × 1.28 ≈ 7.8 requests inside vLLM.
+3. Straight to vLLM there is no admission control: queueing happens only in the gateway, so it's the same as Day 20's `none`.
+4. Through the gateway it depends on the policy; goodput and rejections follow from it.
+5. The gateway gives ~1.5× the goodput by rejecting at least 25%.
+
+### Predictions vs actual
+| # | Predicted | Actual | |
+|---|---|---|---|
+| 1 | TTFT up, TPOT up, throughput up | **C = 10.19 req/s** (same as Day 21's 10.22: a 64-user capacity is a ceiling, not "higher"); TTFT p50 **517 ms** (20× the 1-user 26 ms); TPOT **22.5 ms** (1.4× the 16 ms) | ½: directions right, no numbers |
+| 2 | L = 6.1 × 1.28 s ≈ 7.8 | TPOT at this load **21.1 ms**, not 5 → W = 0.08 + 255 × 0.0211 ≈ **5.5 s** → L = 6.05 × 5.5 ≈ **33 inside vLLM**; 0 rejected; TTFT p50 **76 ms** | ½: the method was exactly right, the input wasn't (5 ms is GPT-2 in our Week 1 engine; Qwen-1.5B's decode floor is 16 ms) |
+| 3 | same as `none` | goodput **1.93** (Day 20 `none`: 1.93), TTFT p50 14.5 s, max **27.8 s** (Day 20: 27.2) | ✅ 1 |
+| 4 | depends on the policy (it was `little`) | goodput **6.54**, **25%** rejected, TTFT p50 **103 ms** | ¼ |
+| 5 | ~1.5× by rejecting ≥25% | **3.4×** (6.54 / 1.93) by rejecting **25%** | ½: the 25% was right |
+
+**Score: ~2.75/5.** Queueing (Q2): the Little's-law method is now right; the miss was the time per token. Anchor it: Qwen-1.5B never decodes faster than ~16 ms per token on this GPU (bytes per step ÷ bandwidth, Day 9).
+
+### Results
+Qwen2.5-1.5B bf16, vLLM 0.34 + gateway (`little`, 1.5 s budget) in Docker Compose, 64-token prompt → 256 tokens, SLO TTFT ≤ 2 s, TPOT ≤ 50 ms.
+
+| Workload | Sent | Rejected | Met the SLO | Goodput | TTFT p50 / p99 / max | TPOT p50 |
+|---|---|---|---|---|---|---|
+| Capacity: 64 users, closed loop | 192 | 0 | 100% | **10.19 req/s** | 517 / 802 / 802 ms | 22.5 ms |
+| Steady: 6.1 req/s for 60 s | 363 | 0 | 100% | **6.05** | 76 / 113 / 130 ms | 21.1 ms |
+| Spike 1.6 C, straight to vLLM | 1,031 | 0 | 19% | **1.93** | 14.5 / 27.5 / 27.8 s | 26.0 ms |
+| Spike 1.6 C, through the gateway | 1,031 | 255 (25%) | 63% | **6.54** | 0.10 / 3.4 / 3.6 s | 24.4 ms |
+
+0 failed requests in all four. Chart: [`../final/day23.png`](../final/day23.png).
+
+### Notes
+- **Little's law checks out everywhere.** Capacity: 10.19 req/s × 6.25 s per request = 63.7 ≈ the 64 users. Steady: 6.05 × 5.5 s ≈ 33 requests inside vLLM, and none waiting, so TTFT is just one prefill plus a step (76 ms).
+- **Why TTFT is 517 ms at 64 users (your Q1):** a request's time is TTFT + 255 × TPOT = 0.52 + 5.74 = 6.25 s, so TTFT is only 8% of it. Your idea is part of it: closed-loop users started together, so they finish and come back in clumps, and each clump's prefills share steps with ~63 running decodes. The run didn't record a breakdown, so the exact split isn't measured.
+- **Day 20 reproduced end to end, in containers.** Straight to vLLM: 1.93 req/s goodput, exactly Day 20's `none`; through the gateway: 6.54 vs Day 20's 6.66 (Day 21 in Compose: 6.56). The number is stable across 3 runs and 2 deployments.
+- **Where the gateway's p99 (3.4 s) comes from.** 122 of the 776 served missed the 2 s TTFT, all of them during the spike (seconds 20–60), spread through it, none outside. The admission test is an *average* estimate (queue ÷ finish rate ≤ 1.5 s), and Poisson bursts push some admitted requests past 2 s anyway. A lower budget (e.g. 1 s) should trade more rejections for fewer misses (not measured). Median TTFT stays 103 ms.
+- The run was done on a warm stack (`--warm`, after a first attempt was killed by the low-memory reaper), so cold start comes from Day 21: 67 s.
+
+### What I learned
+_(pending: by voice)_
+
+---
+
+## Day 24: README, resume bullets, final quiz
+
+_README, diagram, resume bullets and talk track: Claude, at your request (below and in the top-level `README.md`). Yours: the quiz._
+
+### Resume bullets (Claude's draft: edit into your own words)
+Project line: **LLM Serving Lab**: production-style LLM inference stack on a single 8 GB GPU (vLLM, SGLang, Triton, FastAPI, Docker Compose, Helm, Prometheus/Grafana). github.com/lavina98/llm-serving-lab
+
+- Built an LLM serving engine from scratch (naive → static → continuous batching with batched prefill) and a load generator measuring TTFT/TPOT/p99 and goodput; continuous batching raised throughput **10×** over naive serving and met the latency SLO for **100%** of mixed-size requests (vs 33% with static batching).
+- Benchmarked and tuned **vLLM** on Qwen2.5-1.5B: sized the KV cache from first principles (predicted 10.7 concurrent requests, measured 10.9), and quantified each lever: KV capacity **2.9×** req/s, chunked prefill ITL p99 **349 → 109 ms**, prefix caching **3.3×** req/s; compared **SGLang** (within 2%) and **NVIDIA Triton** dynamic batching (**2.3×** on an embedding model).
+- Fit a **7B model on an 8 GB GPU** with AWQ int4 (5.3 GiB weights, KV budget set by hand after the default config left 0 blocks); +18 points on GSM8K over the 1.5B model, with 95% confidence intervals to separate real gains from noise.
+- Designed an **LLM gateway with Little's-law admission control** (estimated wait = queue ÷ live finish rate): under a 1.6× capacity spike it delivered **3.4× the goodput** of vLLM alone and cut median TTFT from **14.5 s to 0.10 s** by rejecting 25% of requests in ~1 ms with `429 Retry-After` (reproduced in 3 runs).
+- Shipped the stack as **Docker Compose** and a **Helm chart** (GPU scheduling, startup/readiness/liveness probes, HPA on a custom Prometheus metric) with **Prometheus/Grafana** alerting; ran a crash drill (recovery in 49 s, every lost request accounted for by Little's law) and showed in simulation that a default Kubernetes rolling update deadlocks on single-GPU nodes.
+
+### 2-minute talk track (for "tell me about a project")
+1. **What** (15 s): "I built a production-style LLM serving stack on a laptop GPU, one layer at a time, and benchmarked every layer: I predicted each result first, then measured it."
+2. **Engine** (25 s): "I started by writing my own engine: naive, then static, then continuous batching. Decode is memory-bound, so batching is nearly free: 10× throughput. That's why vLLM exists, and then I measured what vLLM adds: CUDA graphs, PagedAttention, chunked prefill, prefix caching, each with its number."
+3. **Sizing** (20 s): "I learned to size a deployment from first principles: KV bytes per token, how many requests fit, the decode floor from memory bandwidth, and Little's law for capacity and queueing. On a 7B I found vLLM's default left zero KV blocks on 8 GB and had to set the budget by hand."
+4. **The gateway** (35 s): "The most interesting part was overload. vLLM queues everything, so in a spike everyone waits 20+ seconds. I built a gateway that estimates each newcomer's wait with Little's law, queue over live finish rate, and rejects early if it would miss the SLO. Same spike: 3.4× more requests served within the SLO, median TTFT from 14 s to about 100 ms. A fixed queue cap did much worse, because a limit in requests isn't a limit in seconds."
+5. **Production** (20 s): "Then Compose and Helm, with Prometheus alerts. A crash drill showed the gateway counted failures as finishes and kept admitting into a dead server, so the fix is a circuit breaker. And on GPUs, Kubernetes defaults assume spare capacity: a default rolling update deadlocks on a one-GPU node."
+6. **Takeaway** (5 s): "Admission control handles bursts, autoscaling handles trends, and Little's law explains both."
+
+### Final quiz (all 4 weeks; 6 of 10 are queueing)
+Answer by voice, with numbers. Each question is worth 1.
+
+1. **(Week 1)** Static → continuous batching gave 1.7× req/s on mixed sizes but was slightly *slower* on uniform 256 → 64 traffic. Why both?
+2. **(Week 2)** Qwen2.5-1.5B: 28 layers, 2 KV heads, head dim 128, bf16. KV bytes per token? With 4 GiB free for KV and requests of 512 + 256 tokens, how many run at once?
+3. **(Week 2, queueing)** 64 closed-loop users, 16 slots, each request takes 6 s. How long does a request wait for a slot? What's the throughput?
+4. **(Week 3)** int4 made TPOT 2.35× faster at 1 user but only 1.22× at 64 users. Why the difference?
+5. **(Week 3, queueing)** Triton served 1,350 req/s to 64 closed-loop clients. Average latency? Can any batching knob get p99 to 20 ms? What would?
+6. **(Week 4, queueing)** Capacity 10 req/s; arrivals jump to 15 req/s for 30 s, then drop to 6 req/s. Queue at the end of the jump? Wait for the last one in line? Time to drain?
+7. **(Week 4, queueing)** The gateway's `little` policy with a 2 s budget and capacity 10 req/s: how long does the queue get? At 15 req/s arriving, what fraction is rejected? Why is that better than a fixed cap of 64?
+8. **(Week 4, queueing)** 8 req/s, each request takes 5 s, vLLM is down for 40 s. How many requests fail? With a circuit breaker, which of them still fail, and what changes for the rest?
+9. **(Week 4)** Why doesn't autoscaling help with a 40 s spike on this stack, and what does? When *is* autoscaling worth it?
+10. **(Week 4)** A default Kubernetes rolling update of a 1-replica vLLM on a 1-GPU node: what happens? Give two fixes and their costs.
